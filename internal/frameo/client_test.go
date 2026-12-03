@@ -999,6 +999,30 @@ func TestGetMediaRefusesADestructiveMessageNumber(t *testing.T) {
 	}
 }
 
+func TestGetInfoWithBetaReplyPrefix(t *testing.T) {
+	frame := frameotest.New()
+	frame.ReplyPrefix = 20
+	frame.AsksWhoIsCalling = true
+	// Use a synthetic 89-byte reply, including the 8-byte header.
+	frame.Info = &pb.FrameInfo{
+		Name:         string(bytes.Repeat([]byte{'a'}, 73)),
+		ScreenWidth:  1280,
+		ScreenHeight: 800,
+	}
+	c := setupWith(t, frame, &frameo.Options{Name: "test-client"})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	info, err := c.GetInfo(ctx)
+	if err != nil {
+		t.Fatalf("GetInfo: %v", err)
+	}
+	if !proto.Equal(info, frame.Info) {
+		t.Fatalf("GetInfo returned %v, want %v", info, frame.Info)
+	}
+	waitFor(t, "the introduction", func() bool { return len(frame.ClientNames()) > 0 })
+}
+
 // A real frame opens every connection by asking who is calling, and the name
 // it gets is what it shows beside the photos. The answer goes out on its own
 // goroutine, so the test waits for the frame to hear it.

@@ -42,8 +42,10 @@ func decodeFrame(b []byte) (Frame, error) {
 	if len(b) < frameHeader {
 		return Frame{}, fmt.Errorf("frameo: message of %d bytes is shorter than a header", len(b))
 	}
-	if prefix := binary.BigEndian.Uint32(b[0:4]); prefix != framePrefix {
-		return Frame{}, fmt.Errorf("frameo: message prefix is %d, want %d", prefix, framePrefix)
+	switch prefix := binary.BigEndian.Uint32(b[0:4]); prefix {
+	case framePrefix, framePrefixBeta:
+	default:
+		return Frame{}, fmt.Errorf("frameo: message prefix is %d, want %d or %d", prefix, framePrefix, framePrefixBeta)
 	}
 	return Frame{
 		Type:    int32(binary.BigEndian.Uint32(b[4:8])),
