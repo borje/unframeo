@@ -41,6 +41,63 @@ func TestFrameRoundTrip(t *testing.T) {
 	}
 }
 
+func TestDecodeFramePrefix20(t *testing.T) {
+	// Same two-word header and payload as prefix 18, with prefix 20.
+	body, err := hex.DecodeString("000000140000000401020304")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := decodeFrame(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Type != TypeMedia || !bytes.Equal(f.Payload, []byte{1, 2, 3, 4}) {
+		t.Fatalf("decoded frame = %+v", f)
+	}
+}
+
+func TestReassemblePrefix20(t *testing.T) {
+	// Both multipart envelopes and the reassembled frame may use prefix 20.
+	msg := encodeFrameBytes(TypeMedia, bytes.Repeat([]byte{0x5a}, 2*MaxMessage))
+	msg[3] = 20
+	parts, err := split(msg, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parts) < 2 {
+		t.Fatal("expected a multipart message")
+	}
+	r := newReassembler(0)
+	var whole []byte
+	for _, part := range parts {
+		part[3] = 20
+		f, err := decodeFrame(part)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.Type != TypeMultiPartMessage {
+			t.Fatalf("part type = %d", f.Type)
+		}
+		out, err := r.add(f.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out != nil {
+			whole = out
+		}
+	}
+	if !bytes.Equal(whole, msg) {
+		t.Fatal("reassembled message differs from original")
+	}
+	f, err := decodeFrame(whole)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Type != TypeMedia || !bytes.Equal(f.Payload, msg[frameHeader:]) {
+		t.Fatal("reassembled frame has incorrect type or payload")
+	}
+}
+
 func TestDecodeFrameRejectsBadInput(t *testing.T) {
 	if _, err := decodeFrame([]byte{1, 2, 3}); err == nil {
 		t.Error("want an error for a short message")
