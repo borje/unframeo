@@ -66,6 +66,9 @@ type Frame struct {
 	// AsksWhoIsCalling makes the frame open the conversation with a GetInfo
 	// of its own, as a real frame does, so the client's answer can be seen.
 	AsksWhoIsCalling bool
+	// ReplyPrefix overrides the prefix sent to the client. Requests must still
+	// use the legacy prefix.
+	ReplyPrefix uint32
 	// Library is what a listing reports.
 	Library []*pb.MediaMetaData
 
@@ -251,6 +254,9 @@ func (f *Frame) PermissionRequests() []int32 {
 
 // Serve runs the frame until the connection ends.
 func (f *Frame) Serve(rw MessageRW) error {
+	if f.ReplyPrefix != 0 {
+		rw = replyPrefixPipe{MessageRW: rw, prefix: f.ReplyPrefix}
+	}
 	if f.AsksWhoIsCalling {
 		if err := send(rw, 1, &pb.GetInfo{}); err != nil {
 			return err
@@ -265,6 +271,16 @@ func (f *Frame) Serve(rw MessageRW) error {
 			return err
 		}
 	}
+}
+
+type replyPrefixPipe struct {
+	MessageRW
+	prefix uint32
+}
+
+func (rw replyPrefixPipe) Send(msg []byte) error {
+	binary.BigEndian.PutUint32(msg[:4], rw.prefix)
+	return rw.MessageRW.Send(msg)
 }
 
 func (f *Frame) handle(rw MessageRW, msg []byte) error {

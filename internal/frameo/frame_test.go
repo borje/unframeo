@@ -42,13 +42,24 @@ func TestFrameRoundTrip(t *testing.T) {
 }
 
 func TestDecodeFrameRejectsBadInput(t *testing.T) {
-	if _, err := decodeFrame([]byte{1, 2, 3}); err == nil {
+	if _, err := decodeFrame([]byte{0, 0, 0, 20, 0, 0, 0}); err == nil {
 		t.Error("want an error for a short message")
 	}
 	bad := encodeFrameBytes(TypeMedia, nil)
 	bad[3] = 0x99
 	if _, err := decodeFrame(bad); err == nil {
 		t.Error("want an error for a wrong prefix")
+	}
+}
+
+func TestDecodeBetaGetInfo(t *testing.T) {
+	// Synthetic header-only request matching the length reported by the beta.
+	f, err := decodeFrame([]byte{0, 0, 0, 20, 0, 0, 0, 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Type != TypeGetInfo || len(f.Payload) != 0 {
+		t.Fatalf("decoded %v, want an empty GetInfo", f)
 	}
 }
 
