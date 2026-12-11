@@ -33,17 +33,17 @@ Commands:
   pair <code>        pair with the frame showing this code
   info               describe the frame
   send <file|url>... send photos, from disk or from the web
-  send-batch         send up to 100 photos (max 100) from JSONL on stdin
+  send-batch         send photos described by JSON lines on stdin
   list               list the photos on the frame
-  reactions          collect queued photo reactions from the frame
-  ack-reactions <id>...
-                     acknowledge reaction IDs so the frame drops them
   get <id>... | all  copy photos off the frame into files
   hide <id>...       hide photos without removing them
-  hide-batch         hide up to 100 photos (max 100) from media IDs or JSONL on stdin
+  hide-batch         hide the photos whose ids are on stdin
   show <id>...       show photos that were hidden
   delete <id>...     remove photos from the frame
-  delete-batch       delete up to 100 photos (max 100) from media IDs or JSONL on stdin
+  delete-batch       remove the photos whose ids are on stdin
+  reactions          collect the reactions queued on the frame
+  ack-reactions [<id>...]
+                     tell the frame reactions are handled, so it drops them
   permission view|manage
                      ask the frame's owner to let this client view, or
                      manage, its photos
@@ -65,12 +65,14 @@ Options:
   -id <n>            photo id for send (zero chooses a fresh id)
   -taken <ts>        capture time for send (Unix milliseconds or RFC3339)
   -json              write machine-readable JSON output
-  -ack               with reactions, acknowledge collected reactions
+  -ack               with reactions, acknowledge what was collected
   -out <path>        where get writes: a file for one photo, a directory for many
   -size <which>      which stored copy get asks for: full, preview, or a
                      pixel bound for a frame that divides them elsewhere
                      (default full)
-  -wait <dur>        how long get waits for one photo before asking again (default 6s)
+  -wait <dur>        how long get waits for one photo before asking again
+                     (default 6s), and how long reactions waits for more
+                     after the last one arrives (default 1s)
   -fit               fit the whole photo on screen instead of cropping to fill
   -single-segment    send each photo as one message instead of a series
   -timeout <dur>     give up after this long, covering the whole run (default 15m)
@@ -85,9 +87,18 @@ fetched before the frame is connected to, so a link that does not answer
 costs nothing, and the format is read off the photo itself, falling back to
 what the server called it and then to the URL's own extension.
 
-send-batch, delete-batch, and hide-batch each run over a single connection and
-enforce a hard limit of 100 items per batch; any batch exceeding 100 items is
-rejected before opening a connection.
+-id and -taken make a send repeatable: the same id names the same photo on
+the frame, so a sync can send, hide or delete it later without listing first.
+
+send-batch, hide-batch and delete-batch read stdin, do everything over one
+connection, and write one JSON result per item. They take at most 100 items,
+and refuse a longer batch before connecting. unframeo <command> -h says what
+each reads.
+
+reactions asks the frame for the hearts and the like its owner has tapped,
+which it keeps queued until a client acknowledges them. Without -ack they stay
+queued, so a script can store them first and acknowledge them afterwards with
+ack-reactions, which takes ids as arguments or on stdin.
 
 get writes each photo as <date>_<time>_<id>.<extension> in the current
 directory unless -out says otherwise, so a directory of them sorts into the
@@ -1193,6 +1204,35 @@ func parseSize(s string) (photoSize, error) {
 		return photoSize{}, nil
 	}
 	return photoSize{bound: frameo.Size(n), variant: fmt.Sprintf("%dpx", n), probe: true}, nil
+}
+
+// parseTaken reads -taken, and a send-batch item's taken, as Unix
+// milliseconds or RFC3339. Empty or zero means not given.
+func parseTaken(s string) (time.Time, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, nil
+	}
+	if ms, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if ms == 0 {
+			return time.Time{}, nil
+		}
+		return time.UnixMilli(ms).UTC(), nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t, nil
+	}
+	return time.Time{}, fmt.Errorf("-taken %q: expected Unix milliseconds or RFC3339 timestamp", s)
+}
+
+// wantsHelp says whether a command's arguments ask for its help.
+func wantsHelp(args []string) bool {
+	for _, a := range args {
+		if a == "-h" || a == "--help" {
+			return true
+		}
+	}
+	return false
 }
 
 func parseIDs(args []string) ([]int64, error) {

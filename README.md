@@ -15,11 +15,17 @@ can be fed from a script or a server instead of from the phone app.
     pair <code>          pair with the frame showing this code
     info                 describe the frame and how big its screen is
     send <file|url>...   send photos, from disk or from the web
+    send-batch           send photos described by JSON lines on stdin
     list                 list the photos on the frame
     get <id>... | all    copy photos off the frame into files
     hide <id>...         hide photos without removing them
+    hide-batch           hide the photos whose ids are on stdin
     show <id>...         show photos that were hidden
     delete <id>...       remove photos from the frame
+    delete-batch         remove the photos whose ids are on stdin
+    reactions            collect the reactions queued on the frame
+    ack-reactions [<id>...]
+                         tell the frame reactions are handled, so it drops them
     permission view|manage
                          ask the frame's owner to let this client view, or
                          manage, its photos
@@ -46,6 +52,19 @@ frame shows an Allow prompt on its screen, so someone has to be standing at it,
 and the command waits until they answer or `-timeout` runs out. `manage`
 includes `view`. A command refused for want of permission says to run it.
 
+For scripts, `send -id <n> -taken <time>` sends a photo under an id of the
+caller's choosing, so a sync can find it again without listing, and `-json`
+makes `info`, `list`, `send`, `reactions` and `ack-reactions` print JSON.
+`send-batch` reads one JSON object per line on stdin
+(`{"ref","path","media_id","taken","caption","fit","extension"}`), and
+`hide-batch` and `delete-batch` read ids or `{"media_id","ref"}` lines; each
+works over one connection, writes one JSON result per item, and refuses more
+than 100 items before connecting.
+
+`reactions` collects the hearts and the like tapped on the frame, which it
+keeps queued until a client acknowledges them. Without `-ack` they stay queued,
+so a script can store them first and then run `ack-reactions` with their ids.
+
 The frame shows photos as coming from a name, and asks each client for one
 when it connects. `pair` saves `user@host` as this client's; `name` shows it and
 `name <name>` changes it, for every frame at once.
@@ -56,12 +75,17 @@ when it connects. `pair` saves `user@host` as this client's; `name` shows it and
     -net <how>           local, relay or auto (default auto)
     -discover <dur>      how long to look for the frame locally (default 2s)
     -caption <text>      caption to send with a photo
+    -id <n>              photo id for send (default: a fresh one)
+    -taken <time>        capture time for send, Unix milliseconds or RFC3339
+    -json                print machine-readable JSON
+    -ack                 with reactions, acknowledge what was collected
     -fit                 fit the whole photo on screen instead of cropping
     -out <path>          where get writes: a file for one photo, a directory
                          for many
     -size <which>        which stored copy get asks for (default full)
     -wait <dur>          how long get waits for one photo before asking again
-                         (default 6s)
+                         (default 6s); for reactions, how long to wait for
+                         more after the last (default 1s)
     -timeout <dur>       give up after this long, covering the whole run
                          (default 15m)
     -single-segment      send each photo as one message instead of a series
@@ -197,32 +221,3 @@ the test that asks the frame for permission, which needs someone at the frame
 to tap Allow. The `internal/sdg` and
 `internal/mdns` live tests reach Frameo's own grid servers and the local
 network respectively.
-
-## Fork additions (`mhenaire/unframeo`)
-
-This fork adds script-friendly primitives for idempotent photo synchronization
-and commit-before-ack reaction collection:
-
-- `send -id <int64> -taken <ts>`: explicit `Media.Id` / `ContentId` and capture
-  timestamp (Unix milliseconds or RFC3339). Single-file only when `-id` is non-zero.
-- `send-batch`: reads JSONL upload descriptors on stdin
-  (`{"ref","path","media_id","taken","caption","fit","extension"}`, also accepts
-  `"id"`) over one connection and flushes per-item JSON results
-  (`{"ref","path","id","media_id","ok","error"}`) to stdout. Hard limit:
-  maximum 100 items per batch (enforced before connecting).
-- `delete-batch`: reads newline-delimited `media_id`s or JSONL objects
-  (`{"media_id","ref"}`, also accepts `"id"`) from stdin and deletes them over
-  one connection, emitting per-item JSON results. Hard limit: maximum 100 items
-  per batch (enforced before connecting).
-- `hide-batch`: reads newline-delimited `media_id`s or JSONL objects
-  (`{"media_id","ref"}`, also accepts `"id"`) from stdin and hides them over
-  one connection, emitting per-item JSON results. Hard limit: maximum 100 items
-  per batch (enforced before connecting).
-- `-json`: machine-readable JSON output for `info`, `list`, `send`, `reactions`,
-  and `ack-reactions`.
-- `reactions [-ack] [-wait <dur>]`: triggers a reaction flush (`GetInfo`),
-  collects queued `Reaction(10)` messages (`id`, `media_id`, `type`, `label`,
-  `acknowledge_id`, `timestamp_ms`), and leaves them queued unless `-ack` is set.
-- `ack-reactions [<id>...]`: sends `AcknowledgeReceipt(6)` for reaction IDs
-  given as arguments or on stdin after downstream persistence succeeds.
-
