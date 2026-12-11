@@ -205,9 +205,19 @@ func cmdSendBatch(ctx context.Context, cfg *config.Config, o *options, args []st
 		}
 	}()
 
-	for _, entry := range items {
+	for i, entry := range items {
 		sendErr, fatal := processBatchItem(ctx, cfg, o, &c, entry)
 		if fatal != nil {
+			// Every item still gets its line, so a caller matching results
+			// to what it asked for is never left guessing.
+			for _, left := range items[i+1:] {
+				if werr := writeJSON(o.out, batchResult{
+					Ref: left.raw.Ref, Path: left.raw.Path, ID: left.id, MediaID: left.id,
+					Error: "not sent: " + fatal.Error(),
+				}); werr != nil {
+					return werr
+				}
+			}
 			return fatal
 		}
 		if sendErr != nil {
@@ -356,6 +366,7 @@ func runIDBatch(ctx context.Context, cfg *config.Config, o *options, cmdName str
 
 	c, _, err := connect(ctx, cfg, o)
 	if err != nil {
+		writeIDResults(o, items, err)
 		return err
 	}
 	defer c.Close()
@@ -364,21 +375,32 @@ func runIDBatch(ctx context.Context, cfg *config.Config, o *options, cmdName str
 	for i, item := range items {
 		ids[i] = item.resolved
 	}
+	// The frame takes the ids as one request and answers for all of them at
+	// once, so one refusal is reported against every item.
 	opErr := op(c, ids)
+	if werr := writeIDResults(o, items, opErr); werr != nil {
+		return werr
+	}
+	return opErr
+}
+
+// writeIDResults writes one result line per item, all failed with err, or all
+// done if err is nil.
+func writeIDResults(o *options, items []batchIDItem, err error) error {
 	errStr := ""
-	if opErr != nil {
-		errStr = opErr.Error()
+	if err != nil {
+		errStr = err.Error()
 	}
 	for _, item := range items {
 		if werr := writeJSON(o.out, batchResult{
 			Ref:     item.Ref,
 			ID:      item.resolved,
 			MediaID: item.resolved,
-			OK:      opErr == nil,
+			OK:      err == nil,
 			Error:   errStr,
 		}); werr != nil {
 			return werr
 		}
 	}
-	return opErr
+	return nil
 }

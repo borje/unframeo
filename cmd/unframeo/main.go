@@ -42,7 +42,7 @@ Commands:
   delete <id>...     remove photos from the frame
   delete-batch       remove the photos whose ids are on stdin
   reactions          collect the reactions queued on the frame
-  ack-reactions [<id>...]
+  ack-reactions [<acknowledge_id>...]
                      tell the frame reactions are handled, so it drops them
   permission view|manage
                      ask the frame's owner to let this client view, or
@@ -87,8 +87,10 @@ fetched before the frame is connected to, so a link that does not answer
 costs nothing, and the format is read off the photo itself, falling back to
 what the server called it and then to the URL's own extension.
 
--id and -taken make a send repeatable: the same id names the same photo on
-the frame, so a sync can send, hide or delete it later without listing first.
+-id lets a sync choose the id a photo is filed under, so it can hide or
+delete the photo later without listing first. The frame also uses that id to
+track a transfer, and sending a second photo under an id already used, or
+retrying one that broke off part way, is untested: keep ids unique.
 
 send-batch, hide-batch and delete-batch read stdin, do everything over one
 connection, and write one JSON result per item. They take at most 100 items,
@@ -96,9 +98,12 @@ and refuse a longer batch before connecting. unframeo <command> -h says what
 each reads.
 
 reactions asks the frame for the hearts and the like its owner has tapped,
-which it keeps queued until a client acknowledges them. Without -ack they stay
-queued, so a script can store them first and acknowledge them afterwards with
-ack-reactions, which takes ids as arguments or on stdin.
+which it keeps queued until a client acknowledges them. -ack acknowledges them
+once they are written out. Without it they stay queued, so a script can store
+them first and acknowledge them afterwards with ack-reactions, which takes
+their acknowledge_ids as arguments or on stdin. Options may follow the name of
+these commands, and of info, list and the batch commands, as well as come
+before it.
 
 get writes each photo as <date>_<time>_<id>.<extension> in the current
 directory unless -out says otherwise, so a directory of them sorts into the
@@ -216,6 +221,19 @@ func runWithIO(args []string, stdin io.Reader, stdout io.Writer) error {
 		fmt.Fprint(os.Stderr, usage)
 		return errors.New("run \"unframeo\" with no arguments for usage")
 	}
+	args = fs.Args()
+	// The commands made for scripts also take options after their name, as
+	// in "reactions -ack", which reads naturally and would otherwise be
+	// ignored. The older commands keep stopping at their name: their ids can
+	// be negative, and a negative id is not an option.
+	if len(args) > 0 && optionsAfterName[args[0]] && !wantsHelp(args[1:]) {
+		rest, err := parseInterspersed(fs, args[1:])
+		if err != nil {
+			fmt.Fprint(os.Stderr, usage)
+			return errors.New("run \"unframeo\" with no arguments for usage")
+		}
+		args = append(args[:1:1], rest...)
+	}
 
 	switch o.network {
 	case networkAuto, networkLocal, networkRelay:
@@ -236,7 +254,6 @@ func runWithIO(args []string, stdin io.Reader, stdout io.Writer) error {
 		return err
 	}
 
-	args = fs.Args()
 	if len(args) == 0 {
 		fmt.Fprint(os.Stderr, usage)
 		return errors.New("no command given")
@@ -306,7 +323,7 @@ func dispatch(ctx context.Context, cfg *config.Config, o *options, cmd string, r
 	case "list":
 		return cmdList(ctx, cfg, o)
 	case "reactions":
-		return cmdReactions(ctx, cfg, o)
+		return cmdReactions(ctx, cfg, o, rest)
 	case "ack-reactions":
 		return cmdAckReactions(ctx, cfg, o, rest)
 	case "get":
@@ -1223,6 +1240,30 @@ func parseTaken(s string) (time.Time, error) {
 		return t, nil
 	}
 	return time.Time{}, fmt.Errorf("-taken %q: expected Unix milliseconds or RFC3339 timestamp", s)
+}
+
+// optionsAfterName lists the commands whose options may also follow their
+// name.
+var optionsAfterName = map[string]bool{
+	"info": true, "list": true, "reactions": true, "ack-reactions": true,
+	"send-batch": true, "hide-batch": true, "delete-batch": true,
+}
+
+// parseInterspersed parses options wherever they fall among args, and returns
+// the arguments that are not options, in order.
+func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
+	var rest []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		args = fs.Args()
+		if len(args) == 0 {
+			return rest, nil
+		}
+		rest = append(rest, args[0])
+		args = args[1:]
+	}
 }
 
 // wantsHelp says whether a command's arguments ask for its help.

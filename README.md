@@ -24,7 +24,7 @@ can be fed from a script or a server instead of from the phone app.
     delete <id>...       remove photos from the frame
     delete-batch         remove the photos whose ids are on stdin
     reactions            collect the reactions queued on the frame
-    ack-reactions [<id>...]
+    ack-reactions [<acknowledge_id>...]
                          tell the frame reactions are handled, so it drops them
     permission view|manage
                          ask the frame's owner to let this client view, or
@@ -53,17 +53,21 @@ and the command waits until they answer or `-timeout` runs out. `manage`
 includes `view`. A command refused for want of permission says to run it.
 
 For scripts, `send -id <n> -taken <time>` sends a photo under an id of the
-caller's choosing, so a sync can find it again without listing, and `-json`
-makes `info`, `list`, `send`, `reactions` and `ack-reactions` print JSON.
-`send-batch` reads one JSON object per line on stdin
+caller's choosing, so a sync can find it again without listing. Keep those ids
+unique: the frame also tracks transfers by them, and reusing one is untested.
+`-json` makes `info`, `list`, `send`, `reactions` and `ack-reactions` print
+JSON. `send-batch` reads one JSON object per line on stdin
 (`{"ref","path","media_id","taken","caption","fit","extension"}`), and
 `hide-batch` and `delete-batch` read ids or `{"media_id","ref"}` lines; each
 works over one connection, writes one JSON result per item, and refuses more
 than 100 items before connecting.
 
 `reactions` collects the hearts and the like tapped on the frame, which it
-keeps queued until a client acknowledges them. Without `-ack` they stay queued,
-so a script can store them first and then run `ack-reactions` with their ids.
+keeps queued until a client acknowledges them. `-ack` acknowledges them once
+they are written out; without it they stay queued, so a script can store them
+first and then run `ack-reactions` with their `acknowledge_id`s. These
+commands, `info`, `list` and the batch commands also take their options after
+their name, as in `unframeo reactions -ack`.
 
 The frame shows photos as coming from a name, and asks each client for one
 when it connects. `pair` saves `user@host` as this client's; `name` shows it and

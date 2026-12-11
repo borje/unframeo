@@ -231,3 +231,51 @@ func TestBatchHelpDocumentsMaxLimit(t *testing.T) {
 		}
 	}
 }
+
+// TestBatchReportsEveryItemWhenTheFrameIsUnreachable checks the promise of one
+// result line per item holds when the batch cannot even start.
+func TestBatchReportsEveryItemWhenTheFrameIsUnreachable(t *testing.T) {
+	frame := frameotest.New()
+	pairTestFrame(t, frame)
+	// Paired, but pointed at a server that is not there.
+	dead := "127.0.0.1:1"
+
+	dir := t.TempDir()
+	var stdin strings.Builder
+	for i, name := range []string{"one.webp", "two.webp", "three.webp"} {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("RIFF1111WEBP"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		line, _ := json.Marshal(map[string]any{"ref": name, "path": p, "media_id": int64(i + 1)})
+		stdin.Write(line)
+		stdin.WriteByte('\n')
+	}
+
+	for _, run := range []struct {
+		cmd, stdin string
+	}{
+		{"send-batch", stdin.String()},
+		{"hide-batch", "1\n2\n3\n"},
+		{"delete-batch", "1\n2\n3\n"},
+	} {
+		out, err := runCLIWithStdin(t, run.stdin, "-server", dead, "-net", "relay", "-timeout", "5s", run.cmd)
+		if err == nil {
+			t.Errorf("%s succeeded with no frame to reach", run.cmd)
+		}
+		lines := strings.Split(strings.TrimSpace(out), "\n")
+		if len(lines) != 3 {
+			t.Errorf("%s wrote %d result lines for 3 items:\n%s", run.cmd, len(lines), out)
+			continue
+		}
+		for _, l := range lines {
+			var res batchResult
+			if err := json.Unmarshal([]byte(l), &res); err != nil {
+				t.Fatalf("%s: %v in %q", run.cmd, err, l)
+			}
+			if res.OK || res.Error == "" {
+				t.Errorf("%s reported %+v as done", run.cmd, res)
+			}
+		}
+	}
+}

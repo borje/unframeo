@@ -92,6 +92,11 @@ func DecodeReaction(payload []byte) (Reaction, error) {
 			b = b[m:]
 		}
 	}
+	// The frame drops a reaction by its acknowledge id. Every reaction seen so
+	// far carries one equal to its id; one without falls back to the id.
+	if r.AcknowledgeID == 0 {
+		r.AcknowledgeID = r.ID
+	}
 	r.Label = ReactionLabel(r.Type)
 	return r, nil
 }
@@ -127,17 +132,28 @@ func EncodeReaction(r Reaction) []byte {
 }
 
 // SendAck sends a TypeAcknowledgeReceipt (6) message to the frame for one
-// queued message ID (for example, Reaction.AcknowledgeID or Reaction.ID).
+// queued message, by its acknowledge id (Reaction.AcknowledgeID). Nothing
+// answers it; Acknowledge also confirms the frame has read it.
 func (c *Client) SendAck(ctx context.Context, id uint64) error {
 	return c.send(ctx, TypeAcknowledgeReceipt, &pb.AcknowledgeReceipt{AcknowledgeId: int64(id)})
 }
 
-// Acknowledge sends a TypeAcknowledgeReceipt (6) message for each ID in order.
+// Acknowledge sends a TypeAcknowledgeReceipt (6) message for each id in order,
+// then asks the frame for its information and waits for the answer. The frame
+// sends nothing back for an acknowledgement, and it handles messages in order,
+// so that answer is the only sign the acknowledgements were read before the
+// connection closes.
 func (c *Client) Acknowledge(ctx context.Context, ids []uint64) error {
 	for _, id := range ids {
 		if err := c.SendAck(ctx, id); err != nil {
 			return err
 		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	if _, err := c.GetInfo(ctx); err != nil {
+		return fmt.Errorf("frameo: confirming acknowledgements: %w", err)
 	}
 	return nil
 }
@@ -155,6 +171,7 @@ func (c *Client) DrainReactions(ctx context.Context, settle time.Duration) ([]Re
 
 	var (
 		reactions []Reaction
+		seen      = map[uint64]bool{}
 		info      *pb.FrameInfo
 		gotInfo   bool
 		timer     *time.Timer
@@ -204,7 +221,13 @@ func (c *Client) DrainReactions(ctx context.Context, settle time.Duration) ([]Re
 				if err != nil {
 					return nil, nil, err
 				}
-				reactions = append(reactions, r)
+				// A frame resends everything still queued whenever it is asked
+				// for its information, including by Acknowledge's
+				// confirmation, so the same reaction can arrive twice.
+				if !seen[r.AcknowledgeID] {
+					seen[r.AcknowledgeID] = true
+					reactions = append(reactions, r)
+				}
 				if gotInfo {
 					resetTimer()
 				}

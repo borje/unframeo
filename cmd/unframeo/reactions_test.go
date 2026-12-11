@@ -76,3 +76,39 @@ func TestReactionsAndAckCLI(t *testing.T) {
 		t.Fatalf("expected 0 remaining reactions after stdin ack, got %d", len(rem))
 	}
 }
+
+// TestReactionsAckAfterName covers the order a script is likely to write,
+// options after the command, and a reaction whose acknowledge id differs from
+// its id: the frame drops it by the acknowledge id, which is what is shown.
+func TestReactionsAckAfterName(t *testing.T) {
+	rx := frameo.Reaction{ID: 9001, MediaID: 5001, Type: 1, AcknowledgeID: 9901, TimestampMs: 1700000010000}
+	frame := frameotest.New()
+	frame.QueuedReactions = []frameotest.QueuedReaction{
+		{ID: int64(rx.AcknowledgeID), Payload: frameo.EncodeReaction(rx)},
+	}
+	server := pairTestFrame(t, frame)
+
+	out, err := runCLI(t, "-server", server, "-net", "relay", "reactions", "-wait", "30ms")
+	if err != nil {
+		t.Fatalf("reactions: %v", err)
+	}
+	if !strings.Contains(out, "9901") || strings.Contains(out, "9001") {
+		t.Errorf("reactions should show the acknowledge id 9901 and not the id 9001:\n%s", out)
+	}
+	if len(frame.RemainingReactions()) != 1 {
+		t.Fatal("reactions without -ack dropped the reaction")
+	}
+
+	if _, err := runCLI(t, "-server", server, "-net", "relay", "reactions", "-ack", "-wait", "30ms"); err != nil {
+		t.Fatalf("reactions -ack: %v", err)
+	}
+	// Read as soon as the command returns: Acknowledge waits for the frame to
+	// answer, so the acknowledgement has been handled by now.
+	if rem := frame.RemainingReactions(); len(rem) != 0 {
+		t.Fatalf("reactions -ack left %d queued", len(rem))
+	}
+
+	if _, err := runCLI(t, "-server", server, "-net", "relay", "reactions", "surplus"); err == nil {
+		t.Error("reactions accepted an argument it does not take")
+	}
+}
