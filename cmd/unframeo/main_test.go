@@ -1057,3 +1057,20 @@ func TestRefusalHintsAtThePermissionCommand(t *testing.T) {
 		t.Errorf("err = %v, want the frame's refusal still recognisable underneath the hint", err)
 	}
 }
+
+func runCLIWithStdin(t *testing.T, stdin string, args ...string) (string, error) {
+	t.Helper()
+	var out bytes.Buffer
+	err := runWithIO(args, strings.NewReader(stdin), &out)
+	return out.String(), err
+}
+
+func pairTestFrame(t *testing.T, frame *frameotest.Frame) string {
+	t.Helper()
+	withNoConfig(t)
+	server, code := startFakeFrame(t, frame)
+	if _, err := runCLI(t, "-server", server, "-net", "relay", "pair", code); err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+	return server
+}

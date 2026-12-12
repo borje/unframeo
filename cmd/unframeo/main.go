@@ -34,11 +34,17 @@ Commands:
   pair <code>        pair with the frame showing this code
   info               describe the frame
   send <file|url>... send photos, from disk or from the web
+  send-batch         send photos described by JSON lines on stdin
   list               list the photos on the frame
   get <id>... | all  copy photos off the frame into files
   hide <id>...       hide photos without removing them
+  hide-batch         hide the photos whose ids are on stdin
   show <id>...       show photos that were hidden
   delete <id>...     remove photos from the frame
+  delete-batch       remove the photos whose ids are on stdin
+  reactions          collect the reactions queued on the frame
+  ack-reactions [<acknowledge_id>...]
+                     tell the frame reactions are handled, so it drops them
   permission view|manage
                      ask the frame's owner to let this client view, or
                      manage, its photos
@@ -59,11 +65,17 @@ Options:
   -addr <host:port>  connect directly to this paired frame address; requires
                      -net local and skips mDNS discovery
   -caption <text>    caption to send with a photo
+  -id <n>            photo id for send (zero chooses a fresh id)
+  -taken <ts>        capture time for send (Unix milliseconds or RFC3339)
+  -json              write machine-readable JSON output
+  -ack               with reactions, acknowledge what was collected
   -out <path>        where get writes: a file for one photo, a directory for many
   -size <which>      which stored copy get asks for: full, preview, or a
                      pixel bound for a frame that divides them elsewhere
                      (default full)
-  -wait <dur>        how long get waits for one photo before asking again (default 6s)
+  -wait <dur>        how long get waits for one photo before asking again
+                     (default 6s), and how long reactions waits for more
+                     after the last one arrives (default 1s)
   -fit               fit the whole photo on screen instead of cropping to fill
   -single-segment    send each photo as one message instead of a series
   -timeout <dur>     give up after this long, covering the whole run (default 15m)
@@ -77,6 +89,24 @@ send takes an http or https URL wherever it takes a path. Every photo is
 fetched before the frame is connected to, so a link that does not answer
 costs nothing, and the format is read off the photo itself, falling back to
 what the server called it and then to the URL's own extension.
+
+-id lets a sync choose the id a photo is filed under, so it can hide or
+delete the photo later without listing first. The frame also uses that id to
+track a transfer, and sending a second photo under an id already used, or
+retrying one that broke off part way, is untested: keep ids unique.
+
+send-batch, hide-batch and delete-batch read stdin, do everything over one
+connection, and write one JSON result per item. They take at most 100 items,
+and refuse a longer batch before connecting. unframeo <command> -h says what
+each reads.
+
+reactions asks the frame for the hearts and the like its owner has tapped,
+which it keeps queued until a client acknowledges them. -ack acknowledges them
+once they are written out. Without it they stay queued, so a script can store
+them first and acknowledge them afterwards with ack-reactions, which takes
+their acknowledge_ids as arguments or on stdin. Options may follow the name of
+these commands, and of info, list and the batch commands, as well as come
+before it.
 
 get writes each photo as <date>_<time>_<id>.<extension> in the current
 directory unless -out says otherwise, so a directory of them sorts into the
@@ -127,9 +157,15 @@ it can send and delete photos as this client.
 `
 
 type options struct {
+	in            io.Reader
 	out           io.Writer
 	frame         string
 	caption       string
+	photoID       int64
+	takenFlag     string
+	taken         time.Time
+	jsonOut       bool
+	ack           bool
 	outPath       string
 	sizeFlag      string
 	size          photoSize
@@ -151,17 +187,45 @@ type options struct {
 func main() {
 	if err := run(os.Args[1:], os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "unframeo:", err)
-		os.Exit(1)
+		code := 1
+		var ee *exitError
+		if errors.As(err, &ee) {
+			code = ee.code
+		}
+		os.Exit(code)
 	}
 }
 
+// exitAckFailed is the exit status of "reactions -ack" when the reactions were
+// written in full but acknowledging them failed. It differs from the 1 a failed
+// collection gives because a script must not throw this output away: the frame
+// may already have dropped what it holds.
+const exitAckFailed = 3
+
+// exitError carries an exit status other than 1 for err.
+type exitError struct {
+	err  error
+	code int
+}
+
+func (e *exitError) Error() string { return e.err.Error() }
+func (e *exitError) Unwrap() error { return e.err }
+
 func run(args []string, stdout io.Writer) error {
-	o := options{out: stdout}
+	return runWithIO(args, os.Stdin, stdout)
+}
+
+func runWithIO(args []string, stdin io.Reader, stdout io.Writer) error {
+	o := options{in: stdin, out: stdout}
 	fs := flag.NewFlagSet("unframeo", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
+	fs.Usage = func() {}
 	fs.StringVar(&o.frame, "frame", "", "which paired frame to use")
 	fs.StringVar(&o.caption, "caption", "", "caption to send with a photo")
+	fs.Int64Var(&o.photoID, "id", 0, "photo id for send")
+	fs.StringVar(&o.takenFlag, "taken", "", "capture time for send (Unix milliseconds or RFC3339)")
+	fs.BoolVar(&o.jsonOut, "json", false, "write JSON output")
+	fs.BoolVar(&o.ack, "ack", false, "acknowledge collected reactions")
 	fs.StringVar(&o.outPath, "out", "", "where get writes")
 	fs.StringVar(&o.sizeFlag, "size", "", "which stored copy get asks for")
 	fs.DurationVar(&o.wait, "wait", 0, "how long get waits for one photo before asking again")
@@ -175,7 +239,25 @@ func run(args []string, stdout io.Writer) error {
 	fs.StringVar(&o.server, "server", "", "grid server to use")
 	fs.BoolVar(&o.verbose, "v", false, "log the protocol exchange")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stdout, usage)
+			return nil
+		}
+		fmt.Fprint(os.Stderr, usage)
 		return errors.New("run \"unframeo\" with no arguments for usage")
+	}
+	args = fs.Args()
+	// The commands made for scripts also take options after their name, as
+	// in "reactions -ack", which reads naturally and would otherwise be
+	// ignored. The older commands keep stopping at their name: their ids can
+	// be negative, and a negative id is not an option.
+	if len(args) > 0 && optionsAfterName[args[0]] && !wantsHelp(args[1:]) {
+		rest, err := parseInterspersed(fs, args[1:])
+		if err != nil {
+			fmt.Fprint(os.Stderr, usage)
+			return errors.New("run \"unframeo\" with no arguments for usage")
+		}
+		args = append(args[:1:1], rest...)
 	}
 
 	switch o.network {
@@ -201,8 +283,10 @@ func run(args []string, stdout io.Writer) error {
 	if o.size, err = parseSize(o.sizeFlag); err != nil {
 		return err
 	}
+	if o.taken, err = parseTaken(o.takenFlag); err != nil {
+		return err
+	}
 
-	args = fs.Args()
 	if len(args) == 0 {
 		fmt.Fprint(os.Stderr, usage)
 		return errors.New("no command given")
@@ -219,6 +303,14 @@ func run(args []string, stdout io.Writer) error {
 	if !knownCommands[cmdName] {
 		fmt.Fprint(os.Stderr, usage)
 		return fmt.Errorf("unknown command %q", cmdName)
+	}
+	if wantsHelp(args[1:]) {
+		if msg, ok := subcommandHelp[cmdName]; ok {
+			fmt.Fprint(stdout, msg)
+		} else {
+			fmt.Fprint(stdout, usage)
+		}
+		return nil
 	}
 
 	cfg, err := loadConfig(cmdName, o.configPath)
@@ -255,8 +347,18 @@ func dispatch(ctx context.Context, cfg *config.Config, o *options, cmd string, r
 		return cmdInfo(ctx, cfg, o)
 	case "send":
 		return cmdSend(ctx, cfg, o, rest)
+	case "send-batch":
+		return cmdSendBatch(ctx, cfg, o, rest)
+	case "delete-batch":
+		return cmdDeleteBatch(ctx, cfg, o, rest)
+	case "hide-batch":
+		return cmdHideBatch(ctx, cfg, o, rest)
 	case "list":
 		return cmdList(ctx, cfg, o)
+	case "reactions":
+		return cmdReactions(ctx, cfg, o, rest)
+	case "ack-reactions":
+		return cmdAckReactions(ctx, cfg, o, rest)
 	case "get":
 		return cmdGet(ctx, cfg, o, rest)
 	case "hide":
@@ -324,9 +426,11 @@ func loadConfig(cmdName, path string) (*config.Config, error) {
 // knownCommands is checked before anything is read or written, so an unknown
 // command has no side effects.
 var knownCommands = map[string]bool{
-	"pair": true, "info": true, "send": true, "list": true, "delete": true,
+	"pair": true, "info": true, "send": true, "send-batch": true,
+	"list": true, "delete": true, "delete-batch": true,
+	"reactions": true, "ack-reactions": true,
 	"get":  true,
-	"hide": true, "show": true,
+	"hide": true, "hide-batch": true, "show": true,
 	"permission": true,
 	"discover":   true,
 	"frames":     true, "forget": true, "name": true, "whoami": true, "raw": true,
@@ -727,6 +831,9 @@ func cmdInfo(ctx context.Context, cfg *config.Config, o *options) error {
 	if err != nil {
 		return err
 	}
+	if o.jsonOut {
+		return writeJSONInfo(o.out, frame, info)
+	}
 	fmt.Fprintf(o.out, "%s\n", frame)
 	fmt.Fprintf(o.out, "  Reached     over %s\n", frame.via)
 	fmt.Fprintf(o.out, "  Name        %s\n", info.GetName())
@@ -746,6 +853,9 @@ func cmdSend(ctx context.Context, cfg *config.Config, o *options, args []string)
 	if len(args) == 0 {
 		return errors.New("usage: unframeo send <file|url>...")
 	}
+	if o.photoID != 0 && len(args) > 1 {
+		return errors.New("-id can only be used when sending a single photo")
+	}
 	// Every argument becomes a readable file before anything is connected to,
 	// so an unreadable file or a URL that does not answer is reported without
 	// a round trip rather than part way through a batch.
@@ -762,16 +872,27 @@ func cmdSend(ctx context.Context, cfg *config.Config, o *options, args []string)
 	defer c.Close()
 
 	for _, s := range sources {
+		taken := s.taken
+		if !o.taken.IsZero() {
+			taken = o.taken
+		}
 		id, err := c.SendPhoto(ctx, frameo.Photo{
+			ID:            o.photoID,
 			Path:          s.path,
 			Extension:     s.extension,
-			Taken:         s.taken,
+			Taken:         taken,
 			Caption:       o.caption,
 			Fit:           o.fit,
 			SingleSegment: o.singleSegment,
 		})
 		if err != nil {
 			return fmt.Errorf("sending %s: %w", s.name, err)
+		}
+		if o.jsonOut {
+			if err := writeJSONSent(o.out, frame.name, s.name, id); err != nil {
+				return err
+			}
+			continue
 		}
 		fmt.Fprintf(o.out, "Sent %s to %s as %d.\n", s.name, frame, id)
 	}
@@ -788,6 +909,9 @@ func cmdList(ctx context.Context, cfg *config.Config, o *options) error {
 	items, err := c.ListMedia(ctx)
 	if err != nil {
 		return err
+	}
+	if o.jsonOut {
+		return writeJSONList(o.out, items)
 	}
 	if len(items) == 0 {
 		fmt.Fprintf(o.out, "%s holds no photos.\n", frame)
@@ -1149,6 +1273,59 @@ func parseSize(s string) (photoSize, error) {
 		return photoSize{}, nil
 	}
 	return photoSize{bound: frameo.Size(n), variant: fmt.Sprintf("%dpx", n), probe: true}, nil
+}
+
+// parseTaken reads -taken, and a send-batch item's taken, as Unix
+// milliseconds or RFC3339. Empty or zero means not given.
+func parseTaken(s string) (time.Time, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, nil
+	}
+	if ms, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if ms == 0 {
+			return time.Time{}, nil
+		}
+		return time.UnixMilli(ms).UTC(), nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t, nil
+	}
+	return time.Time{}, fmt.Errorf("-taken %q: expected Unix milliseconds or RFC3339 timestamp", s)
+}
+
+// optionsAfterName lists the commands whose options may also follow their
+// name.
+var optionsAfterName = map[string]bool{
+	"info": true, "list": true, "reactions": true, "ack-reactions": true,
+	"send-batch": true, "hide-batch": true, "delete-batch": true,
+}
+
+// parseInterspersed parses options wherever they fall among args, and returns
+// the arguments that are not options, in order.
+func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
+	var rest []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		args = fs.Args()
+		if len(args) == 0 {
+			return rest, nil
+		}
+		rest = append(rest, args[0])
+		args = args[1:]
+	}
+}
+
+// wantsHelp says whether a command's arguments ask for its help.
+func wantsHelp(args []string) bool {
+	for _, a := range args {
+		if a == "-h" || a == "--help" {
+			return true
+		}
+	}
+	return false
 }
 
 func parseIDs(args []string) ([]int64, error) {
