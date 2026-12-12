@@ -183,9 +183,29 @@ type options struct {
 func main() {
 	if err := run(os.Args[1:], os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "unframeo:", err)
-		os.Exit(1)
+		code := 1
+		var ee *exitError
+		if errors.As(err, &ee) {
+			code = ee.code
+		}
+		os.Exit(code)
 	}
 }
+
+// exitAckFailed is the exit status of "reactions -ack" when the reactions were
+// written in full but acknowledging them failed. It differs from the 1 a failed
+// collection gives because a script must not throw this output away: the frame
+// may already have dropped what it holds.
+const exitAckFailed = 3
+
+// exitError carries an exit status other than 1 for err.
+type exitError struct {
+	err  error
+	code int
+}
+
+func (e *exitError) Error() string { return e.err.Error() }
+func (e *exitError) Unwrap() error { return e.err }
 
 func run(args []string, stdout io.Writer) error {
 	return runWithIO(args, os.Stdin, stdout)

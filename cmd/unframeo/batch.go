@@ -16,6 +16,7 @@ import (
 
 	"github.com/borje/unframeo/internal/config"
 	"github.com/borje/unframeo/internal/frameo"
+	"github.com/borje/unframeo/internal/frameo/pb"
 )
 
 // maxBatchItems bounds single-connection batch operations to keep frame
@@ -31,7 +32,8 @@ line per item to standard output.
 
 Descriptor fields:
   path        file path to upload (required)
-  media_id    optional explicit 64-bit photo id (alias: id)
+  media_id    optional explicit 64-bit photo id, as a number or a string
+              (alias: id)
   taken       optional capture time (Unix milliseconds or RFC3339 string)
   caption     optional caption overriding -caption
   fit         optional bool overriding -fit
@@ -44,8 +46,8 @@ rejected before opening a connection.
 	"delete-batch": `Usage: unframeo [options] delete-batch
 
 Reads newline-delimited media IDs (integers) or JSONL objects
-({"media_id": <int64>, "ref": "..."}; alias: "id") from standard input and
-deletes them over a single connection to the frame, writing one JSON result
+({"media_id": <int64 or string>, "ref": "..."}; alias: "id") from standard
+input and deletes them over a single connection to the frame, writing one JSON result
 line per item to standard output.
 
 Limit: maximum 100 items per batch; batches containing more than 100 items are
@@ -54,8 +56,8 @@ rejected before opening a connection.
 	"hide-batch": `Usage: unframeo [options] hide-batch
 
 Reads newline-delimited media IDs (integers) or JSONL objects
-({"media_id": <int64>, "ref": "..."}; alias: "id") from standard input and
-hides them over a single connection to the frame, writing one JSON result line
+({"media_id": <int64 or string>, "ref": "..."}; alias: "id") from standard
+input and hides them over a single connection to the frame, writing one JSON result line
 per item to standard output.
 
 Limit: maximum 100 items per batch; batches containing more than 100 items are
@@ -85,11 +87,33 @@ func parseTakenJSON(raw json.RawMessage) (time.Time, error) {
 	return time.UnixMilli(ms).UTC(), nil
 }
 
+// jsonID is a 64-bit id read from JSON as either a number or a string holding
+// one. Ids go past 2^53, where a JavaScript number or jq 1.6 rounds them, so the
+// output writes them as strings, and input has to take back what output gave.
+type jsonID int64
+
+func (j *jsonID) UnmarshalJSON(b []byte) error {
+	raw := bytes.TrimSpace(b)
+	if len(raw) > 0 && raw[0] == '"' {
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return err
+		}
+		raw = []byte(s)
+	}
+	n, err := strconv.ParseInt(string(raw), 10, 64)
+	if err != nil {
+		return fmt.Errorf("id %s: expected a 64-bit integer, as a number or a string", string(b))
+	}
+	*j = jsonID(n)
+	return nil
+}
+
 type batchItem struct {
 	Ref       string          `json:"ref,omitempty"`
 	Path      string          `json:"path"`
-	ID        *int64          `json:"id,omitempty"`
-	MediaID   *int64          `json:"media_id,omitempty"`
+	ID        *jsonID         `json:"id,omitempty"`
+	MediaID   *jsonID         `json:"media_id,omitempty"`
 	Taken     json.RawMessage `json:"taken,omitempty"`
 	Caption   string          `json:"caption,omitempty"`
 	Fit       *bool           `json:"fit,omitempty"`
@@ -97,30 +121,30 @@ type batchItem struct {
 }
 
 type batchIDItem struct {
-	Ref      string `json:"ref,omitempty"`
-	ID       *int64 `json:"id,omitempty"`
-	MediaID  *int64 `json:"media_id,omitempty"`
+	Ref      string  `json:"ref,omitempty"`
+	ID       *jsonID `json:"id,omitempty"`
+	MediaID  *jsonID `json:"media_id,omitempty"`
 	resolved int64
 }
 
 type batchResult struct {
 	Ref     string `json:"ref,omitempty"`
 	Path    string `json:"path,omitempty"`
-	ID      int64  `json:"id,omitempty"`
-	MediaID int64  `json:"media_id,omitempty"`
+	ID      int64  `json:"id,string,omitempty"`
+	MediaID int64  `json:"media_id,string,omitempty"`
 	OK      bool   `json:"ok"`
 	Error   string `json:"error,omitempty"`
 }
 
-func resolveBatchID(id, mediaID *int64) (int64, error) {
+func resolveBatchID(id, mediaID *jsonID) (int64, error) {
 	if id != nil && mediaID != nil && *id != *mediaID {
 		return 0, fmt.Errorf("conflicting id (%d) and media_id (%d)", *id, *mediaID)
 	}
 	if mediaID != nil {
-		return *mediaID, nil
+		return int64(*mediaID), nil
 	}
 	if id != nil {
-		return *id, nil
+		return int64(*id), nil
 	}
 	return 0, nil
 }
@@ -196,8 +220,9 @@ func cmdSendBatch(ctx context.Context, cfg *config.Config, o *options, args []st
 	}
 
 	var (
-		c      *frameo.Client
-		failed int
+		c        *frameo.Client
+		failed   int
+		firstErr error
 	)
 	defer func() {
 		if c != nil {
@@ -222,11 +247,16 @@ func cmdSendBatch(ctx context.Context, cfg *config.Config, o *options, args []st
 		}
 		if sendErr != nil {
 			failed++
+			if firstErr == nil {
+				firstErr = sendErr
+			}
 		}
 	}
 
 	if failed > 0 {
-		return fmt.Errorf("%d of %d batch items failed", failed, len(items))
+		// Wrapped, so whatever reads the error, such as the hint at a missing
+		// permission, still sees the frame's own answer.
+		return fmt.Errorf("%d of %d batch items failed, the first with: %w", failed, len(items), firstErr)
 	}
 	return nil
 }
@@ -290,13 +320,7 @@ func processBatchItem(ctx context.Context, cfg *config.Config, o *options, cp **
 		if werr := emitErr(err); werr != nil {
 			return nil, werr
 		}
-		// Frame rejections keep the connection usable for subsequent photos;
-		// transport or context failures terminate the batch.
-		var fe *frameo.FrameError
-		if errors.As(err, &fe) {
-			return err, nil
-		}
-		return err, err
+		return err, batchFatal(err)
 	}
 
 	res.ID = id
@@ -306,6 +330,28 @@ func processBatchItem(ctx context.Context, cfg *config.Config, o *options, cp **
 		return nil, werr
 	}
 	return nil, nil
+}
+
+// batchFatal says whether a failed send ends the batch, returning the error if
+// so. A photo refused before anything was sent, or one the frame refused for
+// itself, leaves the connection usable for the next. A refusal that would apply
+// to every photo, such as a missing permission, ends it: the frame only says so
+// after a photo has been uploaded in full, and there is no sense uploading the
+// rest only to hear the same. Anything else is the connection failing.
+func batchFatal(err error) error {
+	var pfe *frameo.PhotoFileError
+	if errors.As(err, &pfe) {
+		return nil
+	}
+	var fe *frameo.FrameError
+	if errors.As(err, &fe) {
+		switch fe.Code {
+		case pb.Error_MISSING_PERMISSION, pb.Error_UNAUTHORIZED:
+			return err
+		}
+		return nil
+	}
+	return err
 }
 
 func parseBatchIDs(r io.Reader, cmdName string) ([]batchIDItem, error) {
@@ -329,11 +375,12 @@ func parseBatchIDs(r io.Reader, cmdName string) ([]batchIDItem, error) {
 			}
 			item.resolved = id
 		} else {
-			id, err := strconv.ParseInt(string(line), 10, 64)
+			var id jsonID
+			err := id.UnmarshalJSON(line)
 			if err != nil || id == 0 {
 				return nil, fmt.Errorf("%s line %d: invalid media_id %q", cmdName, i+1, string(line))
 			}
-			item.resolved = id
+			item.resolved = int64(id)
 		}
 		items = append(items, item)
 	}

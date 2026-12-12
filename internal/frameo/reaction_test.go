@@ -201,3 +201,25 @@ func TestSendPhotoExplicitID(t *testing.T) {
 		t.Fatalf("frame saw capture_date=%d, want %d", m.GetCaptureDate(), taken.UnixMilli())
 	}
 }
+
+// A reaction that cannot be read is skipped, not allowed to fail the drain: the
+// frame would resend it on every later drain too.
+func TestDrainReactionsSkipsUnreadable(t *testing.T) {
+	good := frameo.Reaction{ID: 1001, MediaID: 5, Type: 1, AcknowledgeID: 1001}
+	frame := frameotest.New()
+	frame.QueuedReactions = []frameotest.QueuedReaction{
+		{ID: 999, Payload: []byte{0x08}}, // a varint tag with no value
+		{ID: int64(good.ID), Payload: frameo.EncodeReaction(good)},
+	}
+	c := setup(t, frame)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	got, _, err := c.DrainReactions(ctx, 25*time.Millisecond)
+	if err != nil {
+		t.Fatalf("DrainReactions: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != good.ID {
+		t.Fatalf("got %+v, want only reaction %d", got, good.ID)
+	}
+}

@@ -60,12 +60,19 @@ JSON. `send-batch` reads one JSON object per line on stdin
 (`{"ref","path","media_id","taken","caption","fit","extension"}`), and
 `hide-batch` and `delete-batch` read ids or `{"media_id","ref"}` lines; each
 works over one connection, writes one JSON result per item, and refuses more
-than 100 items before connecting.
+than 100 items before connecting. A refusal for lack of permission stops a
+`send-batch` at the first photo. Ids are 64-bit and go past what a JavaScript
+number holds exactly, so the JSON gives them as strings, and the batch
+commands take them as strings or numbers.
 
 `reactions` collects the hearts and the like tapped on the frame, which it
 keeps queued until a client acknowledges them. `-ack` acknowledges them once
 they are written out; without it they stay queued, so a script can store them
-first and then run `ack-reactions` with their `acknowledge_id`s. These
+first and then run `ack-reactions` with their `acknowledge_id`s. If the
+reactions were written but acknowledging them failed, `reactions -ack` exits
+with status 3 rather than 1: keep the output, since the frame may already
+have dropped them. A reaction the frame sends that cannot be read is skipped
+with a warning. These
 commands, `info`, `list` and the batch commands also take their options after
 their name, as in `unframeo reactions -ack`.
 

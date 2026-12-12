@@ -10,6 +10,7 @@ package frameotest
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -36,6 +37,13 @@ type Frame struct {
 	// RefuseTransfers makes the frame report an error instead of accepting a
 	// photo, so the failure path can be tested.
 	RefuseTransfers bool
+	// RefuseWith is the code a refused transfer carries. Zero means 7, the
+	// frame failing to receive the item.
+	RefuseWith pb.Error_Code
+	// HangUpAfterAck makes the frame drop the connection as soon as it has
+	// handled an AcknowledgeReceipt, so it never answers the GetInfo a client
+	// sends to confirm its acknowledgements were read.
+	HangUpAfterAck bool
 	// DropAck makes the frame accept a photo but never confirm it.
 	DropAck bool
 	// ListType is the message number this frame answers a listing request on.
@@ -281,6 +289,9 @@ func (f *Frame) RemainingReactions() []QueuedReaction {
 }
 
 // Serve runs the frame until the connection ends.
+// errHangUp ends a conversation the frame chose to end, which is not a failure.
+var errHangUp = errors.New("frameotest: hanging up")
+
 func (f *Frame) Serve(rw MessageRW) error {
 	if f.ReplyPrefix != 0 {
 		rw = replyPrefixPipe{MessageRW: rw, prefix: f.ReplyPrefix}
@@ -296,6 +307,9 @@ func (f *Frame) Serve(rw MessageRW) error {
 			return nil
 		}
 		if err := f.handle(rw, msg); err != nil {
+			if errors.Is(err, errHangUp) {
+				return nil
+			}
 			return err
 		}
 	}
@@ -446,7 +460,11 @@ func (f *Frame) handle(rw MessageRW, msg []byte) error {
 			}
 		}
 		f.QueuedReactions = kept
+		hangUp := f.HangUpAfterAck
 		f.mu.Unlock()
+		if hangUp {
+			return errHangUp
+		}
 		return nil
 
 	case 3: // ClientInfo: the client saying who it is
@@ -524,7 +542,11 @@ func (f *Frame) appendSegment(rw MessageRW, seg *pb.MediaDataSegment) error {
 	}
 	ack := &pb.AcknowledgeReceipt{AcknowledgeId: ackID}
 	if f.RefuseTransfers {
-		ack.Error = &pb.Error{Code: pb.Error_Code(7)} // failed to receive the item
+		code := pb.Error_Code(7) // failed to receive the item
+		if f.RefuseWith != pb.Error_NONE {
+			code = f.RefuseWith
+		}
+		ack.Error = &pb.Error{Code: code}
 	}
 	return send(rw, 6, ack)
 }

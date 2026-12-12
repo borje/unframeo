@@ -53,7 +53,9 @@ func cmdReactions(ctx context.Context, cfg *config.Config, o *options, args []st
 		ids = append(ids, r.AcknowledgeID)
 	}
 	if err := c.Acknowledge(ctx, ids); err != nil {
-		return err
+		return &exitError{code: exitAckFailed, err: fmt.Errorf(
+			"the reactions above were collected in full, but acknowledging them failed, "+
+				"so the frame may or may not still hold them: %w", err)}
 	}
 	if !o.jsonOut {
 		fmt.Fprintf(o.out, "Acknowledged %d %s on %s.\n", len(ids), plural("reaction", len(ids)), frame)
@@ -82,6 +84,16 @@ func writeReactions(o *options, frame *link, reactions []frameo.Reaction) error 
 		}
 	}
 	return nil
+}
+
+// ackIDStrings writes acknowledge ids as strings, for JSON readers that would
+// round them as numbers.
+func ackIDStrings(ids []uint64) []string {
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		out[i] = strconv.FormatUint(id, 10)
+	}
+	return out
 }
 
 func cmdAckReactions(ctx context.Context, cfg *config.Config, o *options, args []string) error {
@@ -118,10 +130,10 @@ func cmdAckReactions(ctx context.Context, cfg *config.Config, o *options, args [
 	if o.jsonOut {
 		return writeJSON(o.out, struct {
 			Frame        string   `json:"frame"`
-			Acknowledged []uint64 `json:"acknowledged"`
+			Acknowledged []string `json:"acknowledged"`
 		}{
 			Frame:        frame.name,
-			Acknowledged: ids,
+			Acknowledged: ackIDStrings(ids),
 		})
 	}
 	fmt.Fprintf(o.out, "Acknowledged %d %s on %s.\n", len(ids), plural("reaction", len(ids)), frame)

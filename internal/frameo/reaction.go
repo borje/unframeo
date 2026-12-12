@@ -18,12 +18,16 @@ const defaultReactionSettle = 500 * time.Millisecond
 
 // Reaction represents a photo reaction queued by a frame and pushed to
 // connected clients as a TypeReaction (10) message.
+//
+// The ids are written to JSON as strings: they go past 2^53, which a
+// JavaScript number or jq 1.6 rounds, and a rounded acknowledge id drops
+// nothing.
 type Reaction struct {
-	ID            uint64 `json:"id"`
-	MediaID       int64  `json:"media_id"`
+	ID            uint64 `json:"id,string"`
+	MediaID       int64  `json:"media_id,string"`
 	Type          int32  `json:"type"`
 	Label         string `json:"label"`
-	AcknowledgeID uint64 `json:"acknowledge_id"`
+	AcknowledgeID uint64 `json:"acknowledge_id,string"`
 	TimestampMs   int64  `json:"timestamp_ms"`
 }
 
@@ -219,7 +223,15 @@ func (c *Client) DrainReactions(ctx context.Context, settle time.Duration) ([]Re
 			case TypeReaction:
 				r, err := DecodeReaction(f.Payload)
 				if err != nil {
-					return nil, nil, err
+					// One reaction that cannot be read must not cost the
+					// others: failing here would fail every later drain too,
+					// since the frame keeps resending what it was not told
+					// to drop.
+					c.log.Warn("skipping a reaction that could not be read", "err", err, "payload", fmt.Sprintf("%x", f.Payload))
+					if gotInfo {
+						resetTimer()
+					}
+					continue
 				}
 				// A frame resends everything still queued whenever it is asked
 				// for its information, including by Acknowledge's

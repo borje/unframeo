@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"net/url"
@@ -141,6 +142,11 @@ func checkPhotoFile(path string) error {
 	}
 	if st.Size() == 0 {
 		return fmt.Errorf("%s is empty", path)
+	}
+	// The frame is told the size in a 32-bit field; SendPhoto refuses a larger
+	// file too, but only after a frame has been dialled.
+	if st.Size() > math.MaxInt32 {
+		return fmt.Errorf("%s is %d bytes, larger than the protocol can describe", path, st.Size())
 	}
 	// Stat says nothing about whether this process may read what it described,
 	// and that answer is worth having now rather than after a frame has been

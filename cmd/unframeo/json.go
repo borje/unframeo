@@ -49,7 +49,7 @@ func writeJSONInfo(w io.Writer, frame *link, info *pb.FrameInfo) error {
 type jsonSent struct {
 	Frame string `json:"frame"`
 	Path  string `json:"path"`
-	ID    int64  `json:"id"`
+	ID    int64  `json:"id,string"`
 }
 
 func writeJSONSent(w io.Writer, frameName, path string, id int64) error {
@@ -61,7 +61,7 @@ func writeJSONSent(w io.Writer, frameName, path string, id int64) error {
 }
 
 type jsonMediaItem struct {
-	MediaID       int64  `json:"media_id"`
+	MediaID       int64  `json:"media_id,string"`
 	Type          int32  `json:"type"`
 	Kind          string `json:"kind"`
 	CaptureDateMs int64  `json:"capture_date_ms"`
