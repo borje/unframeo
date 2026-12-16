@@ -651,3 +651,107 @@ func (c *Client) SendRaw(ctx context.Context, msgType int32, payload []byte) err
 // must not be read from while another operation is in progress, since both
 // take from the same queue.
 func (c *Client) Frames() <-chan Frame { return c.frames }
+
+// Video describes one video to send.
+type Video struct {
+	// Path is the video file. The frame plays what it is given, so it should
+	// already be H.264 with AAC audio in an mp4 and fit Info.MaxVideo, which is
+	// what the app transcodes to before sending.
+	Path string
+	// Thumb is the still the frame shows for the video before it plays. The
+	// app sends a webp; the extension of the path says which format it is.
+	Thumb string
+	// Caption is shown with the video on the frame. Optional.
+	Caption string
+	// Taken is the capture date the frame files the video under. Zero means
+	// the file's modification time.
+	Taken time.Time
+}
+
+// SendVideo transfers one video and its thumbnail and waits for the frame to
+// confirm them.
+//
+// The app announces a video as VIDEO_WITH_THUMB: Size covers the video alone
+// and a single Extra gives the thumbnail's size and format. The video's bytes
+// follow, then the thumbnail's, as one ordered series of segments; only the
+// last segment of the thumbnail asks for the confirmation.
+func (c *Client) SendVideo(ctx context.Context, v Video) (int64, error) {
+	video, err := readMedia(v.Path)
+	if err != nil {
+		return 0, err
+	}
+	thumb, err := readMedia(v.Thumb)
+	if err != nil {
+		return 0, err
+	}
+
+	taken := v.Taken
+	if taken.IsZero() {
+		if st, err := os.Stat(v.Path); err == nil {
+			taken = st.ModTime()
+		} else {
+			taken = time.Now()
+		}
+	}
+
+	id := c.newID()
+	media := &pb.Media{
+		Id:            id,
+		ContentId:     id,
+		Size:          int32(len(video)),
+		FileExtension: extensionOr(v.Path, "mp4"),
+		Type:          pb.Media_VIDEO_WITH_THUMB,
+		CaptureDate:   taken.UnixMilli(),
+		Caption:       v.Caption,
+		Extra: []*pb.Extra{{
+			Size:          int32(len(thumb)),
+			FileExtension: extensionOr(v.Thumb, "webp"),
+		}},
+	}
+	if err := c.send(ctx, TypeMedia, media); err != nil {
+		return 0, err
+	}
+
+	ackID := c.newID()
+	parts := append(chunks(video, false), chunks(thumb, false)...)
+	c.log.Debug("sending video", "path", v.Path, "bytes", len(video), "thumb_bytes", len(thumb), "id", id, "segments", len(parts))
+	for i, chunk := range parts {
+		seg := &pb.MediaDataSegment{Data: chunk}
+		if i == len(parts)-1 {
+			seg.RequiresAcknowledgeReceiptId = ackID
+		}
+		if err := c.send(ctx, TypeMediaDataSegment, seg); err != nil {
+			return 0, err
+		}
+	}
+
+	if err := c.awaitAck(ctx, ackID, "the video to be accepted", "the video"); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+// extensionOr is the extension of path in the frame's form, or fallback for a
+// path that has none.
+func extensionOr(path, fallback string) string {
+	if ext := normalExtension(filepath.Ext(path)); ext != "" {
+		return ext
+	}
+	return fallback
+}
+
+// readMedia reads a file to send, refusing one the frame could not be told the
+// size of.
+func readMedia(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("frameo: %w", err)
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("frameo: %s is empty", path)
+	}
+	if len(data) > math.MaxInt32 {
+		return nil, fmt.Errorf("frameo: %s is %d bytes, larger than the protocol can describe", path, len(data))
+	}
+	return data, nil
+}
