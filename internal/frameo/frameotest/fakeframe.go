@@ -27,6 +27,9 @@ type MessageRW interface {
 type Photo struct {
 	Media *pb.Media
 	Data  []byte
+	// Extras holds the streams the header's Extra entries described, in order:
+	// a video's thumbnail, for one.
+	Extras [][]byte
 }
 
 // Frame is a fake photo frame.
@@ -437,14 +440,25 @@ func (f *Frame) appendSegment(rw MessageRW, seg *pb.MediaDataSegment) error {
 		return fmt.Errorf("frameotest: file data arrived with no transfer open")
 	}
 	t.data = append(t.data, seg.GetData()...)
-	done := len(t.data) >= int(t.media.GetSize())
+	// The file is followed by every extra stream the header announced, so the
+	// transfer is complete only once all of them have arrived.
+	size := t.media.GetSize()
+	for _, x := range t.media.GetExtra() {
+		size += x.GetSize()
+	}
+	done := len(t.data) >= int(size)
 	if done {
 		delete(f.partial, id)
-		if len(t.data) == int(t.media.GetSize()) && !f.RefuseTransfers {
-			f.photos = append(f.photos, Photo{Media: t.media, Data: t.data})
+		if len(t.data) == int(size) && !f.RefuseTransfers {
+			got := Photo{Media: t.media, Data: t.data[:t.media.GetSize()]}
+			rest := t.data[t.media.GetSize():]
+			for _, x := range t.media.GetExtra() {
+				got.Extras = append(got.Extras, rest[:x.GetSize()])
+				rest = rest[x.GetSize():]
+			}
+			f.photos = append(f.photos, got)
 		}
 	}
-	size := t.media.GetSize()
 	got := len(t.data)
 	f.mu.Unlock()
 
