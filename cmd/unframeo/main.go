@@ -505,7 +505,20 @@ func awaitGrid(ctx context.Context, cfg *config.Config, o *options, started <-ch
 		return dialGrid(ctx, cfg, o)
 	}
 	r := <-started
-	return r.g, r.err
+	if r.err != nil {
+		return nil, r.err
+	}
+	// The grid closes a connection that sits idle for a moment after it is
+	// set up, which is what this one did while discovery was looking for the
+	// frame locally. A connection that is already gone is replaced rather
+	// than handed back, or the relay attempt fails with ErrClosed.
+	select {
+	case <-r.g.Done():
+		o.logger().Debug("grid connection closed while looking locally, dialling again", "err", r.g.Err())
+		return dialGrid(ctx, cfg, o)
+	default:
+		return r.g, nil
+	}
 }
 
 // closeGrid disposes of a grid connection nobody waited for, once it arrives.
