@@ -36,15 +36,15 @@ type Grid struct {
 	// MisrouteTo, when set, makes the grid connect every caller to this device
 	// whatever peer id they asked for, standing in for a compromised grid.
 	MisrouteTo *Key
-
-	gridLn  net.Listener
-	relayLn net.Listener
+	gridLn     net.Listener
+	relayLn    net.Listener
 
 	mu      sync.Mutex
 	devices map[string]*device      // by peer id, lowercase hex
 	otps    map[string]*device      // by the digits the grid is given
 	tunnels map[string]tunnelTarget // by tunnel id
 	nextTun int
+	drops   int
 	errs    []error
 	closed  bool
 
@@ -104,6 +104,15 @@ func (g *Grid) Port() int {
 	_, p, _ := net.SplitHostPort(g.Addr())
 	n, _ := strconv.Atoi(p)
 	return n
+}
+
+// SetDropCalls makes the grid answer the next n connection requests by hanging
+// up on the caller, standing in for a grid that closes a connection it has had
+// open for a while.
+func (g *Grid) SetDropCalls(n int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.drops = n
 }
 
 // AddDevice registers a device that clients may connect to, and returns its
@@ -249,6 +258,11 @@ func (g *Grid) handleControl(t *Tunnel, data []byte) error {
 			return fmt.Errorf("grid: call remote: %w", err)
 		}
 		g.mu.Lock()
+		if g.drops > 0 {
+			g.drops--
+			g.mu.Unlock()
+			return io.EOF // Not a fault: returning is what hangs up.
+		}
 		d := g.devices[req.GetPeerId()]
 		if g.MisrouteTo != nil {
 			d = g.devices[hex.EncodeToString(g.MisrouteTo[:])]
