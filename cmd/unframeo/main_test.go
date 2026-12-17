@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -55,6 +56,13 @@ func withNoConfig(t *testing.T) string {
 // -server argument that reaches them along with the pairing code.
 func startFakeFrame(t *testing.T, frame *frameotest.Frame) (server, code string) {
 	t.Helper()
+	return startFakeFrameOn(t, frame, nil)
+}
+
+// startFakeFrameOn is startFakeFrame with a say in how the grid behaves:
+// setup, if given, sees the grid before anything connects to it.
+func startFakeFrameOn(t *testing.T, frame *frameotest.Frame, setup func(*sdgtest.Grid)) (server, code string) {
+	t.Helper()
 	grid, err := sdgtest.NewGrid()
 	if err != nil {
 		t.Fatal(err)
@@ -64,6 +72,10 @@ func startFakeFrame(t *testing.T, frame *frameotest.Frame) (server, code string)
 			t.Errorf("fake grid reported: %v", err)
 		}
 	})
+
+	if setup != nil {
+		setup(grid)
+	}
 
 	const full = "12345678"
 	handler := func(tun *sdgtest.Tunnel) {
@@ -673,6 +685,110 @@ func TestNamedServerMeansTheRelay(t *testing.T) {
 	}
 	if !tryLocally(&options{network: networkAuto}) {
 		t.Error("the default did not search the local network")
+	}
+}
+
+// TestRelayRedialsWhenTheGridHangsUpDuringTheCall covers a grid connection,
+// dialled ahead of time, that is still up when the relay is wanted but goes
+// while the frame is being asked for. The command dials again rather than
+// failing.
+func TestRelayRedialsWhenTheGridHangsUpDuringTheCall(t *testing.T) {
+	withConfig(t)
+	var grid *sdgtest.Grid
+	server, code := startFakeFrameOn(t, frameotest.New(), func(g *sdgtest.Grid) { grid = g })
+	if _, err := runCLI(t, "-server", server, "pair", code); err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+
+	grid.SetDropCalls(1)
+	out, err := runCLI(t, "-server", server, "info")
+	if err != nil {
+		t.Fatalf("info after the grid hung up once: %v", err)
+	}
+	if !strings.Contains(out, "Test Frame") {
+		t.Errorf("info output:\n%s", out)
+	}
+
+	// Once is the limit: a grid that keeps hanging up is reported, not
+	// dialled for ever.
+	grid.SetDropCalls(2)
+	if _, err := runCLI(t, "-server", server, "info"); err == nil {
+		t.Error("info succeeded against a grid that hung up twice")
+	}
+	grid.SetDropCalls(0)
+
+	// A connection made on demand is not retried: only one dialled ahead of
+	// time has had the chance to go stale.
+	grid.SetDropCalls(1)
+	if _, err := runCLI(t, "-server", server, "-net", "relay", "info"); err == nil {
+		t.Error("-net relay dialled again after the grid hung up")
+	}
+}
+
+// TestRelayDoesNotRedialForAFrameThatIsOff covers a frame that is switched off
+// while the grid connection dialled ahead of time goes during the wait. The
+// grid going is not why the call failed, so the command reports the frame at
+// once rather than dialling again and waiting all over.
+func TestRelayDoesNotRedialForAFrameThatIsOff(t *testing.T) {
+	withConfig(t)
+	var grid *sdgtest.Grid
+	server, code := startFakeFrameOn(t, frameotest.New(), func(g *sdgtest.Grid) { grid = g })
+	if _, err := runCLI(t, "-server", server, "pair", code); err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+
+	grid.SetUnanswered(2)
+	defer grid.SetUnanswered(0)
+	before := grid.Dials()
+	_, err := runCLI(t, "-server", server, "info")
+	if err == nil || !strings.Contains(err.Error(), "did not answer") {
+		t.Errorf("err = %v, want the frame reported as not answering", err)
+	}
+	if n := grid.Dials() - before; n != 1 {
+		t.Errorf("the grid was dialled %d times, want once", n)
+	}
+}
+
+// TestAwaitGridReplacesAConnectionThatHasGone covers a grid connection that
+// closed while discovery was still looking for the frame locally: it is
+// replaced, not handed to the relay attempt dead.
+func TestAwaitGridReplacesAConnectionThatHasGone(t *testing.T) {
+	path := withConfig(t)
+	server, _ := startFakeFrame(t, frameotest.New())
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := &options{network: networkAuto, server: server}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	live := <-startGrid(ctx, cfg, o)
+	if live.err != nil {
+		t.Fatal(live.err)
+	}
+	started := make(chan gridDial, 1)
+	started <- live
+	g, early, err := awaitGrid(ctx, cfg, o, started)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g != live.g || !early {
+		t.Error("a live early connection was not handed back as it was")
+	}
+
+	_ = live.g.Close()
+	started <- live
+	g, early, err = awaitGrid(ctx, cfg, o, started)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	if g == live.g || gridGone(g) {
+		t.Error("a closed connection was handed back")
+	}
+	if early {
+		t.Error("a connection dialled on the spot was reported as the early one")
 	}
 }
 

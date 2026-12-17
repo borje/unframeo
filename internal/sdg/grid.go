@@ -389,27 +389,34 @@ func (g *Grid) call(ctx context.Context, msgType byte, build func(id uint32) pro
 
 	if err := g.c.sendControl(msgType, build(id)); err != nil {
 		forget()
-		return nil, fmt.Errorf("sdg: grid: send request: %w", err)
+		// A request that cannot be written means the grid connection is
+		// gone, whether or not the read side has noticed yet.
+		return nil, fmt.Errorf("%w: sdg: grid: send request: %w", ErrClosed, err)
 	}
 
 	select {
 	case reply, ok := <-ch:
 		if !ok {
-			if err := g.Err(); err != nil {
-				return nil, err
-			}
-			return nil, ErrClosed
+			return nil, g.closedErr()
 		}
 		return reply, nil
 	case <-ctx.Done():
 		forget()
 		return nil, ctx.Err()
 	case <-g.done:
-		if err := g.Err(); err != nil {
-			return nil, err
-		}
-		return nil, ErrClosed
+		return nil, g.closedErr()
 	}
+}
+
+// closedErr is what a call returns when the grid connection ended under it: it
+// matches ErrClosed, so callers can tell the grid went from the far end
+// refusing, and carries the cause when there was one. shutdown records the
+// cause before it wakes anyone, so it is there to be read.
+func (g *Grid) closedErr() error {
+	if err := g.Err(); err != nil {
+		return fmt.Errorf("%w: %w", ErrClosed, err)
+	}
+	return ErrClosed
 }
 
 // Connect opens a relayed connection to a paired peer. protocol names the

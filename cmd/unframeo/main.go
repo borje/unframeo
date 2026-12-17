@@ -541,13 +541,8 @@ func connect(ctx context.Context, cfg *config.Config, o *options) (*frameo.Clien
 		}
 	}
 
-	g, err := awaitGrid(ctx, cfg, o, grid)
+	g, p, err := connectRelay(ctx, cfg, o, peer, grid)
 	if err != nil {
-		return nil, nil, err
-	}
-	p, err := g.Connect(ctx, peer, sdg.FrameoProtocol)
-	if err != nil {
-		_ = g.Close()
 		if errors.Is(err, sdg.ErrPeerTimeout) {
 			return nil, nil, fmt.Errorf("frame %q did not answer: it may be switched off or off the network", name)
 		}
@@ -603,13 +598,66 @@ func startGrid(ctx context.Context, cfg *config.Config, o *options) <-chan gridD
 	return ch
 }
 
+// connectRelay reaches the frame through the grid, over the connection already
+// being dialled if there is one. The grid has been seen to hang up on a
+// connection a moment after it is set up, for reasons unknown, and one dialled
+// ahead of time is exposed to that in a way a fresh one is not: it may be gone
+// before it is wanted, or go while the frame is being asked for. Either way
+// the answer is a fresh connection, once.
+func connectRelay(ctx context.Context, cfg *config.Config, o *options, peer sdg.PeerID, started <-chan gridDial) (*sdg.Grid, *sdg.Peer, error) {
+	g, early, err := awaitGrid(ctx, cfg, o, started)
+	if err != nil {
+		return nil, nil, err
+	}
+	p, err := g.Connect(ctx, peer, sdg.FrameoProtocol)
+	// Only a failure the grid's going caused is worth another connection. The
+	// grid may also drop while the relay is waiting on a frame that is
+	// switched off, and asking again then only doubles the wait.
+	if err != nil && early && errors.Is(err, sdg.ErrClosed) && ctx.Err() == nil {
+		o.logger().Debug("grid connection closed while calling the frame, dialling again", "err", err)
+		if g, err = dialGrid(ctx, cfg, o); err != nil {
+			return nil, nil, err
+		}
+		p, err = g.Connect(ctx, peer, sdg.FrameoProtocol)
+	}
+	if err != nil {
+		_ = g.Close()
+		return nil, nil, err
+	}
+	return g, p, nil
+}
+
 // awaitGrid takes the grid connection already being dialled, or dials one now.
-func awaitGrid(ctx context.Context, cfg *config.Config, o *options, started <-chan gridDial) (*sdg.Grid, error) {
+// early reports that the connection returned is the one dialled ahead of time,
+// which may have been sitting idle for a while.
+func awaitGrid(ctx context.Context, cfg *config.Config, o *options, started <-chan gridDial) (g *sdg.Grid, early bool, err error) {
 	if started == nil {
-		return dialGrid(ctx, cfg, o)
+		g, err = dialGrid(ctx, cfg, o)
+		return g, false, err
 	}
 	r := <-started
-	return r.g, r.err
+	if r.err != nil {
+		return nil, false, r.err
+	}
+	// A connection that went while discovery was looking for the frame
+	// locally is replaced rather than handed back, or the relay attempt
+	// fails with ErrClosed.
+	if gridGone(r.g) {
+		o.logger().Debug("grid connection closed while looking locally, dialling again", "err", r.g.Err())
+		g, err = dialGrid(ctx, cfg, o)
+		return g, false, err
+	}
+	return r.g, true, nil
+}
+
+// gridGone reports whether a grid connection has already ended.
+func gridGone(g *sdg.Grid) bool {
+	select {
+	case <-g.Done():
+		return true
+	default:
+		return false
+	}
 }
 
 // closeGrid disposes of a grid connection nobody waited for, once it arrives.
