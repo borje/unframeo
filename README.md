@@ -56,7 +56,12 @@ frame shows until the video plays. With ffmpeg, for example:
     ffmpeg -i in.mov -vf "scale='min(1920,iw)':'min(1088,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2" \
         -c:v libx264 -pix_fmt yuv420p -c:a aac -movflags +faststart clip.mp4
     ffmpeg -i clip.mp4 -frames:v 1 -c:v libwebp -quality 85 clip.webp
-    unframeo send-video clip.mp4 clip.webp
+    unframeo -taken 2025-07-14T18:30:00+02:00 send-video clip.mp4 clip.webp
+
+Without `-taken` the video is filed under its file's modification time, which
+for a freshly transcoded clip is now; `touch -r in.mov clip.mp4` carries the
+original's time over instead. `-id`, `-caption` and `-json` work as they do for
+`send`; `-fit` and `-single-segment` are for photos and are refused.
 
 A newly paired client may send photos and nothing more. `list`, `get`, `hide`,
 `show` and `delete` need the owner's say-so, which `permission` asks for: the
@@ -67,8 +72,8 @@ includes `view`. A command refused for want of permission says to run it.
 For scripts, `send -id <n> -taken <time>` sends a photo under an id of the
 caller's choosing, so a sync can find it again without listing. Keep those ids
 unique: the frame also tracks transfers by them, and reusing one is untested.
-`-json` makes `info`, `list`, `send`, `reactions` and `ack-reactions` print
-JSON. `send-batch` reads one JSON object per line on stdin
+`-json` makes `info`, `list`, `send`, `send-video`, `reactions` and
+`ack-reactions` print JSON. `send-batch` reads one JSON object per line on stdin
 (`{"ref","path","media_id","taken","caption","fit","extension"}`), and
 `hide-batch` and `delete-batch` read ids or `{"media_id","ref"}` lines; each
 works over one connection, writes one JSON result per item, and refuses more
@@ -99,8 +104,9 @@ when it connects. `pair` saves `user@host` as this client's; `name` shows it and
     -discover <dur>      how long to look for the frame locally (default 2s)
     -addr <host:port>     direct frame address; requires -net local, skips mDNS
     -caption <text>      caption to send with a photo
-    -id <n>              photo id for send (default: a fresh one)
-    -taken <time>        capture time for send, Unix milliseconds or RFC3339
+    -id <n>              media id for send and send-video (default: a fresh one)
+    -taken <time>        capture time for send and send-video, Unix milliseconds
+                         or RFC3339
     -json                print machine-readable JSON
     -ack                 with reactions, acknowledge what was collected
     -fit                 fit the whole photo on screen instead of cropping

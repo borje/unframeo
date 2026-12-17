@@ -672,6 +672,9 @@ func (c *Client) Frames() <-chan Frame { return c.frames }
 
 // Video describes one video to send.
 type Video struct {
+	// ID sets the video's Media.Id and Media.ContentId on the frame.
+	// Zero generates a fresh random ID.
+	ID int64
 	// Path is the video file. The frame plays what it is given, so it should
 	// already be H.264 with AAC audio in an mp4 and fit Info.MaxVideo, which is
 	// what the app transcodes to before sending.
@@ -702,6 +705,12 @@ func (c *Client) SendVideo(ctx context.Context, v Video) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	// The frame waits for Size plus every Extra's size, so the two together
+	// have to fit the protocol's 32 bits, not just each on its own.
+	if int64(len(video))+int64(len(thumb)) > math.MaxInt32 {
+		return 0, fmt.Errorf("frameo: %s and %s are %d bytes together, larger than the protocol can describe",
+			v.Path, v.Thumb, int64(len(video))+int64(len(thumb)))
+	}
 
 	taken := v.Taken
 	if taken.IsZero() {
@@ -712,7 +721,10 @@ func (c *Client) SendVideo(ctx context.Context, v Video) (int64, error) {
 		}
 	}
 
-	id := c.newID()
+	id := v.ID
+	if id == 0 {
+		id = c.newID()
+	}
 	media := &pb.Media{
 		Id:            id,
 		ContentId:     id,

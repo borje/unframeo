@@ -524,14 +524,16 @@ func (f *Frame) appendSegment(rw MessageRW, seg *pb.MediaDataSegment) error {
 	t.data = append(t.data, seg.GetData()...)
 	// The file is followed by every extra stream the header announced, so the
 	// transfer is complete only once all of them have arrived.
-	size := t.media.GetSize()
+	// Summed in 64 bits so a header whose sizes overflow 32 together does not
+	// wrap to a total that ends the transfer early.
+	size := int64(t.media.GetSize())
 	for _, x := range t.media.GetExtra() {
-		size += x.GetSize()
+		size += int64(x.GetSize())
 	}
-	done := len(t.data) >= int(size)
+	done := int64(len(t.data)) >= size
 	if done {
 		delete(f.partial, id)
-		if len(t.data) == int(size) && !f.RefuseTransfers {
+		if int64(len(t.data)) == size && !f.RefuseTransfers {
 			got := Photo{Media: t.media, Data: t.data[:t.media.GetSize()]}
 			rest := t.data[t.media.GetSize():]
 			for _, x := range t.media.GetExtra() {

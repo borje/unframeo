@@ -67,8 +67,9 @@ Options:
   -addr <host:port>  connect directly to this paired frame address; requires
                      -net local and skips mDNS discovery
   -caption <text>    caption to send with a photo
-  -id <n>            photo id for send (zero chooses a fresh id)
-  -taken <ts>        capture time for send (Unix milliseconds or RFC3339)
+  -id <n>            media id for send, send-video (zero chooses a fresh id)
+  -taken <ts>        capture time for send, send-video (Unix milliseconds or
+                     RFC3339)
   -json              write machine-readable JSON output
   -ack               with reactions, acknowledge what was collected
   -out <path>        where get writes: a file for one photo, a directory for many
@@ -224,8 +225,8 @@ func runWithIO(args []string, stdin io.Reader, stdout io.Writer) error {
 	fs.Usage = func() {}
 	fs.StringVar(&o.frame, "frame", "", "which paired frame to use")
 	fs.StringVar(&o.caption, "caption", "", "caption to send with a photo")
-	fs.Int64Var(&o.photoID, "id", 0, "photo id for send")
-	fs.StringVar(&o.takenFlag, "taken", "", "capture time for send (Unix milliseconds or RFC3339)")
+	fs.Int64Var(&o.photoID, "id", 0, "photo id for send and send-video")
+	fs.StringVar(&o.takenFlag, "taken", "", "capture time for send and send-video (Unix milliseconds or RFC3339)")
 	fs.BoolVar(&o.jsonOut, "json", false, "write JSON output")
 	fs.BoolVar(&o.ack, "ack", false, "acknowledge collected reactions")
 	fs.StringVar(&o.outPath, "out", "", "where get writes")
@@ -910,15 +911,32 @@ func cmdSendVideo(ctx context.Context, cfg *config.Config, o *options, args []st
 	if len(args) != 2 {
 		return errors.New("usage: unframeo send-video <video.mp4> <thumbnail.webp>")
 	}
+	// These shape how a photo is sent and have no counterpart for a video, so
+	// they are refused rather than quietly ignored.
+	if o.fit {
+		return errors.New("-fit applies to photos only, not send-video")
+	}
+	if o.singleSegment {
+		return errors.New("-single-segment applies to photos only, not send-video")
+	}
 	c, frame, err := connect(ctx, cfg, o)
 	if err != nil {
 		return err
 	}
 	defer c.Close()
 
-	id, err := c.SendVideo(ctx, frameo.Video{Path: args[0], Thumb: args[1], Caption: o.caption})
+	id, err := c.SendVideo(ctx, frameo.Video{
+		ID:      o.photoID,
+		Path:    args[0],
+		Thumb:   args[1],
+		Caption: o.caption,
+		Taken:   o.taken,
+	})
 	if err != nil {
 		return fmt.Errorf("sending %s: %w", args[0], err)
+	}
+	if o.jsonOut {
+		return writeJSONSent(o.out, frame.name, args[0], id)
 	}
 	fmt.Fprintf(o.out, "Sent %s to %s as %d.\n", args[0], frame, id)
 	return nil
