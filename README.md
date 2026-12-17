@@ -15,11 +15,17 @@ can be fed from a script or a server instead of from the phone app.
     pair <code>          pair with the frame showing this code
     info                 describe the frame and how big its screen is
     send <file|url>...   send photos, from disk or from the web
+    send-batch           send photos described by JSON lines on stdin
     list                 list the photos on the frame
     get <id>... | all    copy photos off the frame into files
     hide <id>...         hide photos without removing them
+    hide-batch           hide the photos whose ids are on stdin
     show <id>...         show photos that were hidden
     delete <id>...       remove photos from the frame
+    delete-batch         remove the photos whose ids are on stdin
+    reactions            collect the reactions queued on the frame
+    ack-reactions [<acknowledge_id>...]
+                         tell the frame reactions are handled, so it drops them
     permission view|manage
                          ask the frame's owner to let this client view, or
                          manage, its photos
@@ -46,6 +52,30 @@ frame shows an Allow prompt on its screen, so someone has to be standing at it,
 and the command waits until they answer or `-timeout` runs out. `manage`
 includes `view`. A command refused for want of permission says to run it.
 
+For scripts, `send -id <n> -taken <time>` sends a photo under an id of the
+caller's choosing, so a sync can find it again without listing. Keep those ids
+unique: the frame also tracks transfers by them, and reusing one is untested.
+`-json` makes `info`, `list`, `send`, `reactions` and `ack-reactions` print
+JSON. `send-batch` reads one JSON object per line on stdin
+(`{"ref","path","media_id","taken","caption","fit","extension"}`), and
+`hide-batch` and `delete-batch` read ids or `{"media_id","ref"}` lines; each
+works over one connection, writes one JSON result per item, and refuses more
+than 100 items before connecting. A refusal for lack of permission stops a
+`send-batch` at the first photo. Ids are 64-bit and go past what a JavaScript
+number holds exactly, so the JSON gives them as strings, and the batch
+commands take them as strings or numbers.
+
+`reactions` collects the hearts and the like tapped on the frame, which it
+keeps queued until a client acknowledges them. `-ack` acknowledges them once
+they are written out; without it they stay queued, so a script can store them
+first and then run `ack-reactions` with their `acknowledge_id`s. If the
+reactions were written but acknowledging them failed, `reactions -ack` exits
+with status 3 rather than 1: keep the output, since the frame may already
+have dropped them. A reaction the frame sends that cannot be read is skipped
+with a warning. These
+commands, `info`, `list` and the batch commands also take their options after
+their name, as in `unframeo reactions -ack`.
+
 The frame shows photos as coming from a name, and asks each client for one
 when it connects. `pair` saves `user@host` as this client's; `name` shows it and
 `name <name>` changes it, for every frame at once.
@@ -57,12 +87,17 @@ when it connects. `pair` saves `user@host` as this client's; `name` shows it and
     -discover <dur>      how long to look for the frame locally (default 2s)
     -addr <host:port>     direct frame address; requires -net local, skips mDNS
     -caption <text>      caption to send with a photo
+    -id <n>              photo id for send (default: a fresh one)
+    -taken <time>        capture time for send, Unix milliseconds or RFC3339
+    -json                print machine-readable JSON
+    -ack                 with reactions, acknowledge what was collected
     -fit                 fit the whole photo on screen instead of cropping
     -out <path>          where get writes: a file for one photo, a directory
                          for many
     -size <which>        which stored copy get asks for (default full)
     -wait <dur>          how long get waits for one photo before asking again
-                         (default 6s)
+                         (default 6s); for reactions, how long to wait for
+                         more after the last (default 1s)
     -timeout <dur>       give up after this long, covering the whole run
                          (default 15m)
     -single-segment      send each photo as one message instead of a series
