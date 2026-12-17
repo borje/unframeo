@@ -506,7 +506,10 @@ func connectRelay(ctx context.Context, cfg *config.Config, o *options, peer sdg.
 		return nil, nil, err
 	}
 	p, err := g.Connect(ctx, peer, sdg.FrameoProtocol)
-	if err != nil && early && gridGone(g) && ctx.Err() == nil {
+	// Only a failure the grid's going caused is worth another connection. The
+	// grid may also drop while the relay is waiting on a frame that is
+	// switched off, and asking again then only doubles the wait.
+	if err != nil && early && errors.Is(err, sdg.ErrClosed) && ctx.Err() == nil {
 		o.logger().Debug("grid connection closed while calling the frame, dialling again", "err", err)
 		if g, err = dialGrid(ctx, cfg, o); err != nil {
 			return nil, nil, err

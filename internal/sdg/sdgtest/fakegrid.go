@@ -45,6 +45,8 @@ type Grid struct {
 	tunnels map[string]tunnelTarget // by tunnel id
 	nextTun int
 	drops   int
+	silent  int
+	dials   int
 	errs    []error
 	closed  bool
 
@@ -64,6 +66,8 @@ type device struct {
 type tunnelTarget struct {
 	dev     *device
 	pairing bool
+	// silent makes the relay report that the device never answered.
+	silent bool
 }
 
 // NewGrid starts a grid and its relay on the loopback interface.
@@ -113,6 +117,23 @@ func (g *Grid) SetDropCalls(n int) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.drops = n
+}
+
+// SetUnanswered makes the grid answer the next n connection requests as if the
+// device were switched off: it hands out a tunnel, hangs up on the caller as an
+// idle grid connection may, and the relay then reports that the device never
+// answered.
+func (g *Grid) SetUnanswered(n int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.silent = n
+}
+
+// Dials reports how many grid connections clients have set up so far.
+func (g *Grid) Dials() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.dials
 }
 
 // AddDevice registers a device that clients may connect to, and returns its
@@ -213,6 +234,9 @@ func (g *Grid) handleGrid(nc net.Conn) {
 		g.record(fmt.Errorf("grid handshake: %w", err))
 		return
 	}
+	g.mu.Lock()
+	g.dials++
+	g.mu.Unlock()
 	for {
 		data, err := t.Recv()
 		if err != nil {
@@ -267,7 +291,17 @@ func (g *Grid) handleControl(t *Tunnel, data []byte) error {
 		if g.MisrouteTo != nil {
 			d = g.devices[hex.EncodeToString(g.MisrouteTo[:])]
 		}
+		silent := g.silent > 0
+		if silent {
+			g.silent--
+		}
 		g.mu.Unlock()
+		if silent {
+			if err := g.replyPeerSilent(t, req.GetId(), d); err != nil {
+				return err
+			}
+			return io.EOF // Hang up, as an idle grid connection may.
+		}
 		return g.replyPeer(t, 11, req.GetId(), d, false)
 
 	case 32: // pair remote
@@ -286,6 +320,16 @@ func (g *Grid) handleControl(t *Tunnel, data []byte) error {
 }
 
 func (g *Grid) replyPeer(t *Tunnel, msgType byte, id uint32, d *device, pairing bool) error {
+	return g.reply(t, msgType, id, d, tunnelTarget{dev: d, pairing: pairing})
+}
+
+// replyPeerSilent hands out a tunnel to a device that will not answer.
+func (g *Grid) replyPeerSilent(t *Tunnel, id uint32, d *device) error {
+	return g.reply(t, 11, id, d, tunnelTarget{dev: d, silent: true})
+}
+
+func (g *Grid) reply(t *Tunnel, msgType byte, id uint32, d *device, target tunnelTarget) error {
+	pairing := target.pairing
 	if d != nil && !pairing && d.handler == nil {
 		d = nil // registered for pairing only
 	}
@@ -299,7 +343,8 @@ func (g *Grid) replyPeer(t *Tunnel, msgType byte, id uint32, d *device, pairing 
 	g.mu.Lock()
 	g.nextTun++
 	tun := fmt.Sprintf("tunnel-%d", g.nextTun)
-	g.tunnels[tun] = tunnelTarget{dev: d, pairing: pairing}
+	target.dev = d
+	g.tunnels[tun] = target
 	g.mu.Unlock()
 
 	return g.sendControl(t, msgType, &control.PeerReply{
@@ -369,16 +414,20 @@ func (g *Grid) handleRelay(nc net.Conn) {
 		}
 	}
 
-	if g.ForwardErrorCode != 0 {
-		pb, _ := proto.Marshal(&control.ForwardError{Code: proto.Uint32(g.ForwardErrorCode)})
-		_ = t.writeFrame(append([]byte{3}, pb...))
-		return
-	}
-
 	g.mu.Lock()
 	target := g.tunnels[string(req.GetTunnelId())]
 	delete(g.tunnels, string(req.GetTunnelId()))
 	g.mu.Unlock()
+
+	code := g.ForwardErrorCode
+	if target.silent {
+		code = 4 // the peer never answered
+	}
+	if code != 0 {
+		pb, _ := proto.Marshal(&control.ForwardError{Code: proto.Uint32(code)})
+		_ = t.writeFrame(append([]byte{3}, pb...))
+		return
+	}
 	if target.dev == nil {
 		pb, _ := proto.Marshal(&control.ForwardError{Code: proto.Uint32(3)})
 		_ = t.writeFrame(append([]byte{3}, pb...))

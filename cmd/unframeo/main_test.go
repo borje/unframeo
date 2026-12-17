@@ -725,6 +725,30 @@ func TestRelayRedialsWhenTheGridHangsUpDuringTheCall(t *testing.T) {
 	}
 }
 
+// TestRelayDoesNotRedialForAFrameThatIsOff covers a frame that is switched off
+// while the grid connection dialled ahead of time goes during the wait. The
+// grid going is not why the call failed, so the command reports the frame at
+// once rather than dialling again and waiting all over.
+func TestRelayDoesNotRedialForAFrameThatIsOff(t *testing.T) {
+	withConfig(t)
+	var grid *sdgtest.Grid
+	server, code := startFakeFrameOn(t, frameotest.New(), func(g *sdgtest.Grid) { grid = g })
+	if _, err := runCLI(t, "-server", server, "pair", code); err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+
+	grid.SetUnanswered(2)
+	defer grid.SetUnanswered(0)
+	before := grid.Dials()
+	_, err := runCLI(t, "-server", server, "info")
+	if err == nil || !strings.Contains(err.Error(), "did not answer") {
+		t.Errorf("err = %v, want the frame reported as not answering", err)
+	}
+	if n := grid.Dials() - before; n != 1 {
+		t.Errorf("the grid was dialled %d times, want once", n)
+	}
+}
+
 // TestAwaitGridReplacesAConnectionThatHasGone covers a grid connection that
 // closed while discovery was still looking for the frame locally: it is
 // replaced, not handed to the relay attempt dead.
