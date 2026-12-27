@@ -404,6 +404,12 @@ func (g *Grid) call(ctx context.Context, msgType byte, build func(id uint32) pro
 		forget()
 		return nil, ctx.Err()
 	case <-g.done:
+		// The grid may have answered just before it went, and select picks
+		// either when both are ready. ch is always closed by now or about to
+		// be, by deliver or by shutdown, so this does not block.
+		if reply, ok := <-ch; ok {
+			return reply, nil
+		}
 		return nil, g.closedErr()
 	}
 }
