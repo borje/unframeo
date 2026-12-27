@@ -4,6 +4,8 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -55,6 +57,13 @@ func withNoConfig(t *testing.T) string {
 // -server argument that reaches them along with the pairing code.
 func startFakeFrame(t *testing.T, frame *frameotest.Frame) (server, code string) {
 	t.Helper()
+	return startFakeFrameOn(t, frame, nil)
+}
+
+// startFakeFrameOn is startFakeFrame with a say in how the grid behaves:
+// setup, if given, sees the grid before anything connects to it.
+func startFakeFrameOn(t *testing.T, frame *frameotest.Frame, setup func(*sdgtest.Grid)) (server, code string) {
+	t.Helper()
 	grid, err := sdgtest.NewGrid()
 	if err != nil {
 		t.Fatal(err)
@@ -64,6 +73,10 @@ func startFakeFrame(t *testing.T, frame *frameotest.Frame) (server, code string)
 			t.Errorf("fake grid reported: %v", err)
 		}
 	})
+
+	if setup != nil {
+		setup(grid)
+	}
 
 	const full = "12345678"
 	handler := func(tun *sdgtest.Tunnel) {
@@ -321,6 +334,93 @@ func TestSendSeveralPhotosFromTheCommandLine(t *testing.T) {
 	}
 	if got := len(frame.Photos()); got != 3 {
 		t.Errorf("the frame holds %d photos, want 3", got)
+	}
+}
+
+func TestSendVideoFromTheCommandLine(t *testing.T) {
+	withConfig(t)
+	frame := frameotest.New()
+	server, code := startFakeFrame(t, frame)
+	if _, err := runCLI(t, "-server", server, "pair", code); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	video, thumb := filepath.Join(dir, "clip.mp4"), filepath.Join(dir, "clip.webp")
+	if err := os.WriteFile(video, bytes.Repeat([]byte{1}, 40000), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(thumb, bytes.Repeat([]byte{2}, 3000), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCLI(t, "-server", server, "-caption", "Walk", "send-video", video, thumb)
+	if err != nil {
+		t.Fatalf("send-video: %v", err)
+	}
+	if !strings.Contains(out, "Sent") {
+		t.Errorf("no send reported:\n%s", out)
+	}
+	got := frame.Photos()
+	if len(got) != 1 || len(got[0].Extras) != 1 || got[0].Media.GetCaption() != "Walk" {
+		t.Fatalf("the frame holds %+v", got)
+	}
+	if _, err := runCLI(t, "-server", server, "send-video", video); err == nil {
+		t.Error("send-video without a thumbnail was accepted")
+	}
+}
+
+// send-video honours the script options send takes, and refuses the photo-only
+// ones rather than ignoring them.
+func TestSendVideoTakesTheScriptOptions(t *testing.T) {
+	withConfig(t)
+	frame := frameotest.New()
+	server, code := startFakeFrame(t, frame)
+	if _, err := runCLI(t, "-server", server, "pair", code); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	video, thumb := filepath.Join(dir, "clip.mp4"), filepath.Join(dir, "clip.webp")
+	if err := os.WriteFile(video, bytes.Repeat([]byte{1}, 4000), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(thumb, bytes.Repeat([]byte{2}, 300), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCLI(t, "-server", server, "-json", "-id", "42",
+		"-taken", "2024-06-01T10:00:00Z", "send-video", video, thumb)
+	if err != nil {
+		t.Fatalf("send-video: %v", err)
+	}
+	var sent struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(out), &sent); err != nil {
+		t.Fatalf("output is not JSON: %v\n%s", err, out)
+	}
+	if sent.ID != "42" {
+		t.Errorf("reported id %q, want 42:\n%s", sent.ID, out)
+	}
+	got := frame.Photos()
+	if len(got) != 1 {
+		t.Fatalf("the frame holds %d items, want 1", len(got))
+	}
+	if id := got[0].Media.GetId(); id != 42 {
+		t.Errorf("filed under id %d, want 42", id)
+	}
+	want := time.Date(2024, 6, 1, 10, 0, 0, 0, time.UTC).UnixMilli()
+	if d := got[0].Media.GetCaptureDate(); d != want {
+		t.Errorf("capture date %d, want %d", d, want)
+	}
+
+	for _, flags := range [][]string{{"-fit"}, {"-scale", "fill"}, {"-focus", "0.5,0.1"}, {"-single-segment"}} {
+		args := append(append([]string{"-server", server}, flags...), "send-video", video, thumb)
+		if _, err := runCLI(t, args...); err == nil {
+			t.Errorf("send-video %v was accepted", flags)
+		}
+	}
+	if n := len(frame.Photos()); n != 1 {
+		t.Errorf("a refused send-video reached the frame: it holds %d items", n)
 	}
 }
 
@@ -673,6 +773,110 @@ func TestNamedServerMeansTheRelay(t *testing.T) {
 	}
 	if !tryLocally(&options{network: networkAuto}) {
 		t.Error("the default did not search the local network")
+	}
+}
+
+// TestRelayRedialsWhenTheGridHangsUpDuringTheCall covers a grid connection,
+// dialled ahead of time, that is still up when the relay is wanted but goes
+// while the frame is being asked for. The command dials again rather than
+// failing.
+func TestRelayRedialsWhenTheGridHangsUpDuringTheCall(t *testing.T) {
+	withConfig(t)
+	var grid *sdgtest.Grid
+	server, code := startFakeFrameOn(t, frameotest.New(), func(g *sdgtest.Grid) { grid = g })
+	if _, err := runCLI(t, "-server", server, "pair", code); err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+
+	grid.SetDropCalls(1)
+	out, err := runCLI(t, "-server", server, "info")
+	if err != nil {
+		t.Fatalf("info after the grid hung up once: %v", err)
+	}
+	if !strings.Contains(out, "Test Frame") {
+		t.Errorf("info output:\n%s", out)
+	}
+
+	// Once is the limit: a grid that keeps hanging up is reported, not
+	// dialled for ever.
+	grid.SetDropCalls(2)
+	if _, err := runCLI(t, "-server", server, "info"); err == nil {
+		t.Error("info succeeded against a grid that hung up twice")
+	}
+	grid.SetDropCalls(0)
+
+	// A connection made on demand is not retried: only one dialled ahead of
+	// time has had the chance to go stale.
+	grid.SetDropCalls(1)
+	if _, err := runCLI(t, "-server", server, "-net", "relay", "info"); err == nil {
+		t.Error("-net relay dialled again after the grid hung up")
+	}
+}
+
+// TestRelayDoesNotRedialForAFrameThatIsOff covers a frame that is switched off
+// while the grid connection dialled ahead of time goes during the wait. The
+// grid going is not why the call failed, so the command reports the frame at
+// once rather than dialling again and waiting all over.
+func TestRelayDoesNotRedialForAFrameThatIsOff(t *testing.T) {
+	withConfig(t)
+	var grid *sdgtest.Grid
+	server, code := startFakeFrameOn(t, frameotest.New(), func(g *sdgtest.Grid) { grid = g })
+	if _, err := runCLI(t, "-server", server, "pair", code); err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+
+	grid.SetUnanswered(2)
+	defer grid.SetUnanswered(0)
+	before := grid.Dials()
+	_, err := runCLI(t, "-server", server, "info")
+	if err == nil || !strings.Contains(err.Error(), "did not answer") {
+		t.Errorf("err = %v, want the frame reported as not answering", err)
+	}
+	if n := grid.Dials() - before; n != 1 {
+		t.Errorf("the grid was dialled %d times, want once", n)
+	}
+}
+
+// TestAwaitGridReplacesAConnectionThatHasGone covers a grid connection that
+// closed while discovery was still looking for the frame locally: it is
+// replaced, not handed to the relay attempt dead.
+func TestAwaitGridReplacesAConnectionThatHasGone(t *testing.T) {
+	path := withConfig(t)
+	server, _ := startFakeFrame(t, frameotest.New())
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := &options{network: networkAuto, server: server}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	live := <-startGrid(ctx, cfg, o)
+	if live.err != nil {
+		t.Fatal(live.err)
+	}
+	started := make(chan gridDial, 1)
+	started <- live
+	g, early, err := awaitGrid(ctx, cfg, o, started)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g != live.g || !early {
+		t.Error("a live early connection was not handed back as it was")
+	}
+
+	_ = live.g.Close()
+	started <- live
+	g, early, err = awaitGrid(ctx, cfg, o, started)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	if g == live.g || gridGone(g) {
+		t.Error("a closed connection was handed back")
+	}
+	if early {
+		t.Error("a connection dialled on the spot was reported as the early one")
 	}
 }
 
@@ -1127,4 +1331,21 @@ func TestScaleAndFocusFlagsAreChecked(t *testing.T) {
 			t.Errorf("%v was rejected: %v", good, err)
 		}
 	}
+}
+
+func runCLIWithStdin(t *testing.T, stdin string, args ...string) (string, error) {
+	t.Helper()
+	var out bytes.Buffer
+	err := runWithIO(args, strings.NewReader(stdin), &out)
+	return out.String(), err
+}
+
+func pairTestFrame(t *testing.T, frame *frameotest.Frame) string {
+	t.Helper()
+	withNoConfig(t)
+	server, code := startFakeFrame(t, frame)
+	if _, err := runCLI(t, "-server", server, "-net", "relay", "pair", code); err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+	return server
 }

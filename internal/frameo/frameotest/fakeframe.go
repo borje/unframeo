@@ -10,6 +10,7 @@ package frameotest
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -27,6 +28,9 @@ type MessageRW interface {
 type Photo struct {
 	Media *pb.Media
 	Data  []byte
+	// Extras holds the streams the header's Extra entries described, in order:
+	// a video's thumbnail, for one.
+	Extras [][]byte
 }
 
 // Frame is a fake photo frame.
@@ -36,6 +40,13 @@ type Frame struct {
 	// RefuseTransfers makes the frame report an error instead of accepting a
 	// photo, so the failure path can be tested.
 	RefuseTransfers bool
+	// RefuseWith is the code a refused transfer carries. Zero means 7, the
+	// frame failing to receive the item.
+	RefuseWith pb.Error_Code
+	// HangUpAfterAck makes the frame drop the connection as soon as it has
+	// handled an AcknowledgeReceipt, so it never answers the GetInfo a client
+	// sends to confirm its acknowledgements were read.
+	HangUpAfterAck bool
 	// DropAck makes the frame accept a photo but never confirm it.
 	DropAck bool
 	// ListType is the message number this frame answers a listing request on.
@@ -66,8 +77,18 @@ type Frame struct {
 	// AsksWhoIsCalling makes the frame open the conversation with a GetInfo
 	// of its own, as a real frame does, so the client's answer can be seen.
 	AsksWhoIsCalling bool
+	// ReplyPrefix overrides the prefix sent to the client. Requests must still
+	// use the legacy prefix.
+	ReplyPrefix uint32
 	// Library is what a listing reports.
 	Library []*pb.MediaMetaData
+	// QueuedReactions are raw TypeReaction (10) payloads pushed when GetInfo
+	// arrives, staying queued until acknowledged by AcknowledgeReceipt (6).
+	QueuedReactions []QueuedReaction
+	// ReactionsBeforeInfo sends queued reactions ahead of FrameInfo when GetInfo
+	// is handled, matching observed real-frame bursts where reactions race
+	// ahead of FrameInfo.
+	ReactionsBeforeInfo bool
 
 	// GetMediaType is the message number this frame serves photos on.
 	// Configurable for the same reason as ListType.
@@ -127,6 +148,7 @@ type Frame struct {
 	unknown  []int32
 	segments int
 	requests []*pb.GetMedia
+	acked    []int64
 	// names is what the client called itself, once per introduction.
 	names []string
 	// permissions is what the client asked to be allowed, in order.
@@ -140,6 +162,12 @@ type Frame struct {
 	stalledHeader *pb.Media
 	stalledStream []byte
 	nextMulti     int64
+}
+
+// QueuedReaction is a reaction queued on the fake frame awaiting acknowledgement.
+type QueuedReaction struct {
+	ID      int64
+	Payload []byte
 }
 
 // Servable is a photo this frame will hand out when asked for it.
@@ -249,8 +277,28 @@ func (f *Frame) PermissionRequests() []int32 {
 	return append([]int32(nil), f.permissions...)
 }
 
+// AckedIDs lists receipt acknowledgement IDs received from the client.
+func (f *Frame) AckedIDs() []int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]int64(nil), f.acked...)
+}
+
+// RemainingReactions returns the queued reactions not yet acknowledged.
+func (f *Frame) RemainingReactions() []QueuedReaction {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]QueuedReaction(nil), f.QueuedReactions...)
+}
+
 // Serve runs the frame until the connection ends.
+// errHangUp ends a conversation the frame chose to end, which is not a failure.
+var errHangUp = errors.New("frameotest: hanging up")
+
 func (f *Frame) Serve(rw MessageRW) error {
+	if f.ReplyPrefix != 0 {
+		rw = replyPrefixPipe{MessageRW: rw, prefix: f.ReplyPrefix}
+	}
 	if f.AsksWhoIsCalling {
 		if err := send(rw, 1, &pb.GetInfo{}); err != nil {
 			return err
@@ -262,9 +310,22 @@ func (f *Frame) Serve(rw MessageRW) error {
 			return nil
 		}
 		if err := f.handle(rw, msg); err != nil {
+			if errors.Is(err, errHangUp) {
+				return nil
+			}
 			return err
 		}
 	}
+}
+
+type replyPrefixPipe struct {
+	MessageRW
+	prefix uint32
+}
+
+func (rw replyPrefixPipe) Send(msg []byte) error {
+	binary.BigEndian.PutUint32(msg[:4], rw.prefix)
+	return rw.MessageRW.Send(msg)
 }
 
 func (f *Frame) handle(rw MessageRW, msg []byte) error {
@@ -366,8 +427,48 @@ func (f *Frame) handle(rw MessageRW, msg []byte) error {
 	case 1: // GetInfo
 		f.mu.Lock()
 		info := proto.Clone(f.Info).(*pb.FrameInfo)
+		reactions := append([]QueuedReaction(nil), f.QueuedReactions...)
+		before := f.ReactionsBeforeInfo
 		f.mu.Unlock()
-		return send(rw, 2, info)
+		if before {
+			for _, r := range reactions {
+				if err := sendBytes(rw, 10, r.Payload); err != nil {
+					return err
+				}
+			}
+		}
+		if err := send(rw, 2, info); err != nil {
+			return err
+		}
+		if !before {
+			for _, r := range reactions {
+				if err := sendBytes(rw, 10, r.Payload); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+
+	case 6: // AcknowledgeReceipt
+		var ack pb.AcknowledgeReceipt
+		if err := proto.Unmarshal(payload, &ack); err != nil {
+			return fmt.Errorf("frameotest: malformed acknowledge receipt: %w", err)
+		}
+		f.mu.Lock()
+		f.acked = append(f.acked, ack.GetAcknowledgeId())
+		kept := f.QueuedReactions[:0]
+		for _, r := range f.QueuedReactions {
+			if r.ID != ack.GetAcknowledgeId() {
+				kept = append(kept, r)
+			}
+		}
+		f.QueuedReactions = kept
+		hangUp := f.HangUpAfterAck
+		f.mu.Unlock()
+		if hangUp {
+			return errHangUp
+		}
+		return nil
 
 	case 3: // ClientInfo: the client saying who it is
 		var who pb.ClientInfo
@@ -421,14 +522,27 @@ func (f *Frame) appendSegment(rw MessageRW, seg *pb.MediaDataSegment) error {
 		return fmt.Errorf("frameotest: file data arrived with no transfer open")
 	}
 	t.data = append(t.data, seg.GetData()...)
-	done := len(t.data) >= int(t.media.GetSize())
+	// The file is followed by every extra stream the header announced, so the
+	// transfer is complete only once all of them have arrived.
+	// Summed in 64 bits so a header whose sizes overflow 32 together does not
+	// wrap to a total that ends the transfer early.
+	size := int64(t.media.GetSize())
+	for _, x := range t.media.GetExtra() {
+		size += int64(x.GetSize())
+	}
+	done := int64(len(t.data)) >= size
 	if done {
 		delete(f.partial, id)
-		if len(t.data) == int(t.media.GetSize()) && !f.RefuseTransfers {
-			f.photos = append(f.photos, Photo{Media: t.media, Data: t.data})
+		if int64(len(t.data)) == size && !f.RefuseTransfers {
+			got := Photo{Media: t.media, Data: t.data[:t.media.GetSize()]}
+			rest := t.data[t.media.GetSize():]
+			for _, x := range t.media.GetExtra() {
+				got.Extras = append(got.Extras, rest[:x.GetSize()])
+				rest = rest[x.GetSize():]
+			}
+			f.photos = append(f.photos, got)
 		}
 	}
-	size := t.media.GetSize()
 	got := len(t.data)
 	f.mu.Unlock()
 
@@ -444,7 +558,11 @@ func (f *Frame) appendSegment(rw MessageRW, seg *pb.MediaDataSegment) error {
 	}
 	ack := &pb.AcknowledgeReceipt{AcknowledgeId: ackID}
 	if f.RefuseTransfers {
-		ack.Error = &pb.Error{Code: pb.Error_Code(7)} // failed to receive the item
+		code := pb.Error_Code(7) // failed to receive the item
+		if f.RefuseWith != pb.Error_NONE {
+			code = f.RefuseWith
+		}
+		ack.Error = &pb.Error{Code: code}
 	}
 	return send(rw, 6, ack)
 }
@@ -661,6 +779,10 @@ func send(rw MessageRW, msgType int32, m proto.Message) error {
 	if err != nil {
 		return err
 	}
+	return sendBytes(rw, msgType, payload)
+}
+
+func sendBytes(rw MessageRW, msgType int32, payload []byte) error {
 	buf := make([]byte, 8+len(payload))
 	binary.BigEndian.PutUint32(buf[0:4], 18)
 	binary.BigEndian.PutUint32(buf[4:8], uint32(msgType))

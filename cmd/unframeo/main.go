@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -33,11 +34,19 @@ Commands:
   pair <code>        pair with the frame showing this code
   info               describe the frame
   send <file|url>... send photos, from disk or from the web
+  send-batch         send photos described by JSON lines on stdin
+  send-video <video> <thumbnail>
+                     send a video with the still the frame shows for it
   list               list the photos on the frame
   get <id>... | all  copy photos off the frame into files
   hide <id>...       hide photos without removing them
+  hide-batch         hide the photos whose ids are on stdin
   show <id>...       show photos that were hidden
   delete <id>...     remove photos from the frame
+  delete-batch       remove the photos whose ids are on stdin
+  reactions          collect the reactions queued on the frame
+  ack-reactions [<acknowledge_id>...]
+                     tell the frame reactions are handled, so it drops them
   permission view|manage
                      ask the frame's owner to let this client view, or
                      manage, its photos
@@ -55,12 +64,21 @@ Options:
                      local network first and fall back (default auto)
   -discover <dur>    how long to look for the frame on the local network
                      (default 2s)
+  -addr <host:port>  connect directly to this paired frame address; requires
+                     -net local and skips mDNS discovery
   -caption <text>    caption to send with a photo
+  -id <n>            media id for send, send-video (zero chooses a fresh id)
+  -taken <ts>        capture time for send, send-video (Unix milliseconds or
+                     RFC3339)
+  -json              write machine-readable JSON output
+  -ack               with reactions, acknowledge what was collected
   -out <path>        where get writes: a file for one photo, a directory for many
   -size <which>      which stored copy get asks for: full, preview, or a
                      pixel bound for a frame that divides them elsewhere
                      (default full)
-  -wait <dur>        how long get waits for one photo before asking again (default 6s)
+  -wait <dur>        how long get waits for one photo before asking again
+                     (default 6s), and how long reactions waits for more
+                     after the last one arrives (default 1s)
   -fit               fit the whole photo on screen instead of cropping to fill
                      (the same as -scale fit)
   -scale <how>       how the frame fits each photo: fill (crop to fill the
@@ -80,6 +98,24 @@ send takes an http or https URL wherever it takes a path. Every photo is
 fetched before the frame is connected to, so a link that does not answer
 costs nothing, and the format is read off the photo itself, falling back to
 what the server called it and then to the URL's own extension.
+
+-id lets a sync choose the id a photo is filed under, so it can hide or
+delete the photo later without listing first. The frame also uses that id to
+track a transfer, and sending a second photo under an id already used, or
+retrying one that broke off part way, is untested: keep ids unique.
+
+send-batch, hide-batch and delete-batch read stdin, do everything over one
+connection, and write one JSON result per item. They take at most 100 items,
+and refuse a longer batch before connecting. unframeo <command> -h says what
+each reads.
+
+reactions asks the frame for the hearts and the like its owner has tapped,
+which it keeps queued until a client acknowledges them. -ack acknowledges them
+once they are written out. Without it they stay queued, so a script can store
+them first and acknowledge them afterwards with ack-reactions, which takes
+their acknowledge_ids as arguments or on stdin. Options may follow the name of
+these commands, and of info, list and the batch commands, as well as come
+before it.
 
 get writes each photo as <date>_<time>_<id>.<extension> in the current
 directory unless -out says otherwise, so a directory of them sorts into the
@@ -130,9 +166,15 @@ it can send and delete photos as this client.
 `
 
 type options struct {
+	in            io.Reader
 	out           io.Writer
 	frame         string
 	caption       string
+	photoID       int64
+	takenFlag     string
+	taken         time.Time
+	jsonOut       bool
+	ack           bool
 	outPath       string
 	sizeFlag      string
 	size          photoSize
@@ -146,6 +188,7 @@ type options struct {
 	timeout       time.Duration
 	network       string
 	discover      time.Duration
+	localAddr     string
 	configPath    string
 	server        string
 	verbose       bool
@@ -157,17 +200,45 @@ type options struct {
 func main() {
 	if err := run(os.Args[1:], os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "unframeo:", err)
-		os.Exit(1)
+		code := 1
+		var ee *exitError
+		if errors.As(err, &ee) {
+			code = ee.code
+		}
+		os.Exit(code)
 	}
 }
 
+// exitAckFailed is the exit status of "reactions -ack" when the reactions were
+// written in full but acknowledging them failed. It differs from the 1 a failed
+// collection gives because a script must not throw this output away: the frame
+// may already have dropped what it holds.
+const exitAckFailed = 3
+
+// exitError carries an exit status other than 1 for err.
+type exitError struct {
+	err  error
+	code int
+}
+
+func (e *exitError) Error() string { return e.err.Error() }
+func (e *exitError) Unwrap() error { return e.err }
+
 func run(args []string, stdout io.Writer) error {
-	o := options{out: stdout}
+	return runWithIO(args, os.Stdin, stdout)
+}
+
+func runWithIO(args []string, stdin io.Reader, stdout io.Writer) error {
+	o := options{in: stdin, out: stdout}
 	fs := flag.NewFlagSet("unframeo", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
+	fs.Usage = func() {}
 	fs.StringVar(&o.frame, "frame", "", "which paired frame to use")
 	fs.StringVar(&o.caption, "caption", "", "caption to send with a photo")
+	fs.Int64Var(&o.photoID, "id", 0, "photo id for send and send-video")
+	fs.StringVar(&o.takenFlag, "taken", "", "capture time for send and send-video (Unix milliseconds or RFC3339)")
+	fs.BoolVar(&o.jsonOut, "json", false, "write JSON output")
+	fs.BoolVar(&o.ack, "ack", false, "acknowledge collected reactions")
 	fs.StringVar(&o.outPath, "out", "", "where get writes")
 	fs.StringVar(&o.sizeFlag, "size", "", "which stored copy get asks for")
 	fs.DurationVar(&o.wait, "wait", 0, "how long get waits for one photo before asking again")
@@ -178,11 +249,30 @@ func run(args []string, stdout io.Writer) error {
 	fs.DurationVar(&o.timeout, "timeout", 15*time.Minute, "give up after this long")
 	fs.StringVar(&o.network, "net", networkAuto, "local, relay or auto")
 	fs.DurationVar(&o.discover, "discover", 2*time.Second, "how long to look for the frame on the local network")
+	fs.StringVar(&o.localAddr, "addr", "", "direct frame host:port; requires -net local")
 	fs.StringVar(&o.configPath, "config", "", "configuration file")
 	fs.StringVar(&o.server, "server", "", "grid server to use")
 	fs.BoolVar(&o.verbose, "v", false, "log the protocol exchange")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stdout, usage)
+			return nil
+		}
+		fmt.Fprint(os.Stderr, usage)
 		return errors.New("run \"unframeo\" with no arguments for usage")
+	}
+	args = fs.Args()
+	// The commands made for scripts also take options after their name, as
+	// in "reactions -ack", which reads naturally and would otherwise be
+	// ignored. The older commands keep stopping at their name: their ids can
+	// be negative, and a negative id is not an option.
+	if len(args) > 0 && optionsAfterName[args[0]] && !wantsHelp(args[1:]) {
+		rest, err := parseInterspersed(fs, args[1:])
+		if err != nil {
+			fmt.Fprint(os.Stderr, usage)
+			return errors.New("run \"unframeo\" with no arguments for usage")
+		}
+		args = append(args[:1:1], rest...)
 	}
 
 	switch o.network {
@@ -196,6 +286,14 @@ func run(args []string, stdout io.Writer) error {
 	if o.discover <= 0 {
 		return fmt.Errorf("-discover %v: expected a positive duration", o.discover)
 	}
+	if o.localAddr != "" {
+		if o.network != networkLocal {
+			return errors.New("-addr requires -net local")
+		}
+		if _, err := directEndpoint(o.localAddr); err != nil {
+			return err
+		}
+	}
 	var err error
 	if o.size, err = parseSize(o.sizeFlag); err != nil {
 		return err
@@ -206,8 +304,10 @@ func run(args []string, stdout io.Writer) error {
 	if o.focus, err = parseFocus(o.focusFlag); err != nil {
 		return err
 	}
+	if o.taken, err = parseTaken(o.takenFlag); err != nil {
+		return err
+	}
 
-	args = fs.Args()
 	if len(args) == 0 {
 		fmt.Fprint(os.Stderr, usage)
 		return errors.New("no command given")
@@ -224,6 +324,14 @@ func run(args []string, stdout io.Writer) error {
 	if !knownCommands[cmdName] {
 		fmt.Fprint(os.Stderr, usage)
 		return fmt.Errorf("unknown command %q", cmdName)
+	}
+	if wantsHelp(args[1:]) {
+		if msg, ok := subcommandHelp[cmdName]; ok {
+			fmt.Fprint(stdout, msg)
+		} else {
+			fmt.Fprint(stdout, usage)
+		}
+		return nil
 	}
 
 	cfg, err := loadConfig(cmdName, o.configPath)
@@ -260,8 +368,20 @@ func dispatch(ctx context.Context, cfg *config.Config, o *options, cmd string, r
 		return cmdInfo(ctx, cfg, o)
 	case "send":
 		return cmdSend(ctx, cfg, o, rest)
+	case "send-batch":
+		return cmdSendBatch(ctx, cfg, o, rest)
+	case "delete-batch":
+		return cmdDeleteBatch(ctx, cfg, o, rest)
+	case "hide-batch":
+		return cmdHideBatch(ctx, cfg, o, rest)
+	case "send-video":
+		return cmdSendVideo(ctx, cfg, o, rest)
 	case "list":
 		return cmdList(ctx, cfg, o)
+	case "reactions":
+		return cmdReactions(ctx, cfg, o, rest)
+	case "ack-reactions":
+		return cmdAckReactions(ctx, cfg, o, rest)
 	case "get":
 		return cmdGet(ctx, cfg, o, rest)
 	case "hide":
@@ -329,9 +449,11 @@ func loadConfig(cmdName, path string) (*config.Config, error) {
 // knownCommands is checked before anything is read or written, so an unknown
 // command has no side effects.
 var knownCommands = map[string]bool{
-	"pair": true, "info": true, "send": true, "list": true, "delete": true,
+	"pair": true, "info": true, "send": true, "send-batch": true, "send-video": true,
+	"list": true, "delete": true, "delete-batch": true,
+	"reactions": true, "ack-reactions": true,
 	"get":  true,
-	"hide": true, "show": true,
+	"hide": true, "hide-batch": true, "show": true,
 	"permission": true,
 	"discover":   true,
 	"frames":     true, "forget": true, "name": true, "whoami": true, "raw": true,
@@ -442,13 +564,8 @@ func connect(ctx context.Context, cfg *config.Config, o *options) (*frameo.Clien
 		}
 	}
 
-	g, err := awaitGrid(ctx, cfg, o, grid)
+	g, p, err := connectRelay(ctx, cfg, o, peer, grid)
 	if err != nil {
-		return nil, nil, err
-	}
-	p, err := g.Connect(ctx, peer, sdg.FrameoProtocol)
-	if err != nil {
-		_ = g.Close()
 		if errors.Is(err, sdg.ErrPeerTimeout) {
 			return nil, nil, fmt.Errorf("frame %q did not answer: it may be switched off or off the network", name)
 		}
@@ -504,13 +621,66 @@ func startGrid(ctx context.Context, cfg *config.Config, o *options) <-chan gridD
 	return ch
 }
 
+// connectRelay reaches the frame through the grid, over the connection already
+// being dialled if there is one. The grid has been seen to hang up on a
+// connection a moment after it is set up, for reasons unknown, and one dialled
+// ahead of time is exposed to that in a way a fresh one is not: it may be gone
+// before it is wanted, or go while the frame is being asked for. Either way
+// the answer is a fresh connection, once.
+func connectRelay(ctx context.Context, cfg *config.Config, o *options, peer sdg.PeerID, started <-chan gridDial) (*sdg.Grid, *sdg.Peer, error) {
+	g, early, err := awaitGrid(ctx, cfg, o, started)
+	if err != nil {
+		return nil, nil, err
+	}
+	p, err := g.Connect(ctx, peer, sdg.FrameoProtocol)
+	// Only a failure the grid's going caused is worth another connection. The
+	// grid may also drop while the relay is waiting on a frame that is
+	// switched off, and asking again then only doubles the wait.
+	if err != nil && early && errors.Is(err, sdg.ErrClosed) && ctx.Err() == nil {
+		o.logger().Debug("grid connection closed while calling the frame, dialling again", "err", err)
+		if g, err = dialGrid(ctx, cfg, o); err != nil {
+			return nil, nil, err
+		}
+		p, err = g.Connect(ctx, peer, sdg.FrameoProtocol)
+	}
+	if err != nil {
+		_ = g.Close()
+		return nil, nil, err
+	}
+	return g, p, nil
+}
+
 // awaitGrid takes the grid connection already being dialled, or dials one now.
-func awaitGrid(ctx context.Context, cfg *config.Config, o *options, started <-chan gridDial) (*sdg.Grid, error) {
+// early reports that the connection returned is the one dialled ahead of time,
+// which may have been sitting idle for a while.
+func awaitGrid(ctx context.Context, cfg *config.Config, o *options, started <-chan gridDial) (g *sdg.Grid, early bool, err error) {
 	if started == nil {
-		return dialGrid(ctx, cfg, o)
+		g, err = dialGrid(ctx, cfg, o)
+		return g, false, err
 	}
 	r := <-started
-	return r.g, r.err
+	if r.err != nil {
+		return nil, false, r.err
+	}
+	// A connection that went while discovery was looking for the frame
+	// locally is replaced rather than handed back, or the relay attempt
+	// fails with ErrClosed.
+	if gridGone(r.g) {
+		o.logger().Debug("grid connection closed while looking locally, dialling again", "err", r.g.Err())
+		g, err = dialGrid(ctx, cfg, o)
+		return g, false, err
+	}
+	return r.g, true, nil
+}
+
+// gridGone reports whether a grid connection has already ended.
+func gridGone(g *sdg.Grid) bool {
+	select {
+	case <-g.Done():
+		return true
+	default:
+		return false
+	}
 }
 
 // closeGrid disposes of a grid connection nobody waited for, once it arrives.
@@ -540,6 +710,16 @@ func connectLocal(ctx context.Context, cfg *config.Config, o *options, peer sdg.
 	if err != nil {
 		return nil, none, err
 	}
+	if o.localAddr != "" {
+		ep, err := directEndpoint(o.localAddr)
+		if err != nil {
+			return nil, none, err
+		}
+		dial, cancel := context.WithTimeout(ctx, localDialTimeout)
+		defer cancel()
+		p, err := sdg.DialLocal(dial, ep, peer, id, sdg.LocalProtocol, &sdg.Options{Logger: o.logger()})
+		return p, ep, err
+	}
 
 	look, cancel := context.WithTimeout(ctx, o.discover)
 	defer cancel()
@@ -568,6 +748,15 @@ func connectLocal(ctx context.Context, cfg *config.Config, o *options, peer sdg.
 		return nil, ep, err
 	}
 	return p, ep, nil
+}
+
+func directEndpoint(address string) (sdg.Endpoint, error) {
+	host, port, err := net.SplitHostPort(address)
+	n, numberErr := strconv.Atoi(port)
+	if err != nil || host == "" || numberErr != nil || n < 1 || n > 65535 {
+		return sdg.Endpoint{}, fmt.Errorf("-addr %q: expected host:port with port 1..65535", address)
+	}
+	return sdg.Endpoint{Host: host, Port: n}, nil
 }
 
 // cmdDiscover reports the frames advertising themselves on this network,
@@ -713,6 +902,9 @@ func cmdInfo(ctx context.Context, cfg *config.Config, o *options) error {
 	if err != nil {
 		return err
 	}
+	if o.jsonOut {
+		return writeJSONInfo(o.out, frame, info)
+	}
 	fmt.Fprintf(o.out, "%s\n", frame)
 	fmt.Fprintf(o.out, "  Reached     over %s\n", frame.via)
 	fmt.Fprintf(o.out, "  Name        %s\n", info.GetName())
@@ -732,6 +924,9 @@ func cmdSend(ctx context.Context, cfg *config.Config, o *options, args []string)
 	if len(args) == 0 {
 		return errors.New("usage: unframeo send <file|url>...")
 	}
+	if o.photoID != 0 && len(args) > 1 {
+		return errors.New("-id can only be used when sending a single photo")
+	}
 	// Every argument becomes a readable file before anything is connected to,
 	// so an unreadable file or a URL that does not answer is reported without
 	// a round trip rather than part way through a batch.
@@ -748,10 +943,15 @@ func cmdSend(ctx context.Context, cfg *config.Config, o *options, args []string)
 	defer c.Close()
 
 	for _, s := range sources {
+		taken := s.taken
+		if !o.taken.IsZero() {
+			taken = o.taken
+		}
 		id, err := c.SendPhoto(ctx, frameo.Photo{
+			ID:            o.photoID,
 			Path:          s.path,
 			Extension:     s.extension,
-			Taken:         s.taken,
+			Taken:         taken,
 			Caption:       o.caption,
 			Fit:           o.fit,
 			Scale:         o.scale,
@@ -761,8 +961,58 @@ func cmdSend(ctx context.Context, cfg *config.Config, o *options, args []string)
 		if err != nil {
 			return fmt.Errorf("sending %s: %w", s.name, err)
 		}
+		if o.jsonOut {
+			if err := writeJSONSent(o.out, frame.name, s.name, id); err != nil {
+				return err
+			}
+			continue
+		}
 		fmt.Fprintf(o.out, "Sent %s to %s as %d.\n", s.name, frame, id)
 	}
+	return nil
+}
+
+// cmdSendVideo sends one video with the thumbnail the frame shows for it. The
+// video is sent as it is: transcoding it to what the frame plays is the
+// caller's job.
+func cmdSendVideo(ctx context.Context, cfg *config.Config, o *options, args []string) error {
+	if len(args) != 2 {
+		return errors.New("usage: unframeo send-video <video.mp4> <thumbnail.webp>")
+	}
+	// These shape how a photo is sent and have no counterpart for a video, so
+	// they are refused rather than quietly ignored.
+	if o.fit {
+		return errors.New("-fit applies to photos only, not send-video")
+	}
+	if o.scaleFlag != "" {
+		return errors.New("-scale applies to photos only, not send-video")
+	}
+	if o.focusFlag != "" {
+		return errors.New("-focus applies to photos only, not send-video")
+	}
+	if o.singleSegment {
+		return errors.New("-single-segment applies to photos only, not send-video")
+	}
+	c, frame, err := connect(ctx, cfg, o)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+
+	id, err := c.SendVideo(ctx, frameo.Video{
+		ID:      o.photoID,
+		Path:    args[0],
+		Thumb:   args[1],
+		Caption: o.caption,
+		Taken:   o.taken,
+	})
+	if err != nil {
+		return fmt.Errorf("sending %s: %w", args[0], err)
+	}
+	if o.jsonOut {
+		return writeJSONSent(o.out, frame.name, args[0], id)
+	}
+	fmt.Fprintf(o.out, "Sent %s to %s as %d.\n", args[0], frame, id)
 	return nil
 }
 
@@ -776,6 +1026,9 @@ func cmdList(ctx context.Context, cfg *config.Config, o *options) error {
 	items, err := c.ListMedia(ctx)
 	if err != nil {
 		return err
+	}
+	if o.jsonOut {
+		return writeJSONList(o.out, items)
 	}
 	if len(items) == 0 {
 		fmt.Fprintf(o.out, "%s holds no photos.\n", frame)
@@ -1179,6 +1432,59 @@ func parseFocus(s string) (*[2]float32, error) {
 		return nil, bad
 	}
 	return &[2]float32{float32(x), float32(y)}, nil
+}
+
+// parseTaken reads -taken, and a send-batch item's taken, as Unix
+// milliseconds or RFC3339. Empty or zero means not given.
+func parseTaken(s string) (time.Time, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, nil
+	}
+	if ms, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if ms == 0 {
+			return time.Time{}, nil
+		}
+		return time.UnixMilli(ms).UTC(), nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t, nil
+	}
+	return time.Time{}, fmt.Errorf("-taken %q: expected Unix milliseconds or RFC3339 timestamp", s)
+}
+
+// optionsAfterName lists the commands whose options may also follow their
+// name.
+var optionsAfterName = map[string]bool{
+	"info": true, "list": true, "reactions": true, "ack-reactions": true,
+	"send-batch": true, "hide-batch": true, "delete-batch": true,
+}
+
+// parseInterspersed parses options wherever they fall among args, and returns
+// the arguments that are not options, in order.
+func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
+	var rest []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		args = fs.Args()
+		if len(args) == 0 {
+			return rest, nil
+		}
+		rest = append(rest, args[0])
+		args = args[1:]
+	}
+}
+
+// wantsHelp says whether a command's arguments ask for its help.
+func wantsHelp(args []string) bool {
+	for _, a := range args {
+		if a == "-h" || a == "--help" {
+			return true
+		}
+	}
+	return false
 }
 
 func parseIDs(args []string) ([]int64, error) {

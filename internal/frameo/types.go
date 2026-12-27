@@ -10,13 +10,13 @@ import (
 	"github.com/borje/unframeo/internal/frameo/pb"
 )
 
-// Every message is framed as two big-endian 32-bit integers followed by a
-// protobuf: a constant, then the type that says which protobuf it is.
+// The header is two big-endian 32-bit words: a prefix and a message type.
 const (
-	// framePrefix precedes every message. The frame reads it but dispatches
-	// only on the type that follows.
-	framePrefix = 18
-	frameHeader = 8
+	framePrefix = 18 // legacy prefix used when sending
+	// Frameo 1.33.3 (build 82110) returned this prefix after a legacy GetInfo.
+	// Read it with the same layout, pending confirmation on that firmware.
+	framePrefixBeta = 20
+	frameHeader     = 8
 )
 
 // Message types. These are the values the frame dispatches on.
