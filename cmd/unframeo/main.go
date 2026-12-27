@@ -997,9 +997,15 @@ func cmdSendVideo(ctx context.Context, cfg *config.Config, o *options, args []st
 	}
 
 	video := args[0]
+	if _, err := os.Stat(video); err != nil {
+		return err
+	}
 	var thumb string
 	if len(args) == 2 {
 		thumb = args[1]
+		if err := checkThumbnail(thumb); err != nil {
+			return err
+		}
 	} else {
 		dir, err := os.MkdirTemp("", "unframeo-")
 		if err != nil {

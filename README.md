@@ -58,8 +58,8 @@ frame shows until the video plays. With ffmpeg, for example:
         -c:v libx264 -pix_fmt yuv420p -c:a aac -movflags +faststart clip.mp4
     unframeo -taken 2025-07-14T18:30:00+02:00 send-video clip.mp4
 
-The still is a typical frame from the first few seconds, picked by ffmpeg,
-which has to be installed for it. To choose it yourself, name an image after
+The still is a typical one of the first 100 frames, at most 1280 pixels a side,
+picked by ffmpeg, which has to be installed for it. To choose it yourself, name an image after
 the video, and ffmpeg is not needed:
 
     ffmpeg -ss 12 -i clip.mp4 -frames:v 1 -c:v libwebp -quality 85 clip.webp

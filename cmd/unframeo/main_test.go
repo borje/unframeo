@@ -350,7 +350,7 @@ func TestSendVideoFromTheCommandLine(t *testing.T) {
 	if err := os.WriteFile(video, bytes.Repeat([]byte{1}, 40000), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(thumb, bytes.Repeat([]byte{2}, 3000), 0o600); err != nil {
+	if err := os.WriteFile(thumb, append([]byte("RIFF\x00\x00\x00\x00WEBPVP8 "), bytes.Repeat([]byte{2}, 3000)...), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	out, err := runCLI(t, "-server", server, "-caption", "Walk", "send-video", video, thumb)
@@ -386,7 +386,7 @@ func TestSendVideoTakesTheScriptOptions(t *testing.T) {
 	if err := os.WriteFile(video, bytes.Repeat([]byte{1}, 4000), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(thumb, bytes.Repeat([]byte{2}, 300), 0o600); err != nil {
+	if err := os.WriteFile(thumb, append([]byte("RIFF\x00\x00\x00\x00WEBPVP8 "), bytes.Repeat([]byte{2}, 300)...), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	out, err := runCLI(t, "-server", server, "-json", "-id", "42",

@@ -4,11 +4,15 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
+	"time"
 )
 
 // The temporary thumbnail is sent and then removed. A stand-in for ffmpeg
@@ -52,11 +56,61 @@ func TestSendVideoWithoutFFmpegSendsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", t.TempDir())
-	if _, err := runCLI(t, "-server", server, "send-video", video); err == nil {
-		t.Error("send-video made a thumbnail without ffmpeg")
+	if _, err := runCLI(t, "-server", server, "send-video", video); !errors.Is(err, exec.ErrNotFound) {
+		t.Errorf("err = %v, want one saying ffmpeg was not found", err)
 	}
 	if n := len(frame.Photos()); n != 0 {
 		t.Errorf("the frame holds %d items", n)
+	}
+}
+
+// Two videos are a likely mistake now that one alone is accepted.
+func TestSendVideoRefusesAThumbnailThatIsNoImage(t *testing.T) {
+	frame, server := pairedFrame(t)
+	video := filepath.Join(t.TempDir(), "clip.mp4")
+	if err := os.WriteFile(video, []byte("\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, thumb := range []string{video, video + ".missing"} {
+		if _, err := runCLI(t, "-server", server, "send-video", video, thumb); err == nil {
+			t.Errorf("%s was accepted as a thumbnail", thumb)
+		}
+	}
+	if n := len(frame.Photos()); n != 0 {
+		t.Errorf("the frame holds %d items", n)
+	}
+}
+
+// A failing ffmpeg is reported with what it said, and one that hangs is given
+// up on when the context ends, even if it is a script with a child of its own.
+func TestExtractThumbnailFailures(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in for ffmpeg is a shell script")
+	}
+	bin, out := t.TempDir(), filepath.Join(t.TempDir(), "out.webp")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	script := func(body string) {
+		if err := os.WriteFile(filepath.Join(bin, "ffmpeg"), []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script("echo no such codec >&2; exit 1")
+	if err := extractThumbnail(t.Context(), "clip.mp4", out); err == nil || !strings.Contains(err.Error(), "no such codec") {
+		t.Errorf("err = %v, want what ffmpeg said", err)
+	}
+	script("exit 0")
+	if err := extractThumbnail(t.Context(), "clip.mp4", out); err == nil {
+		t.Error("a missing still was not reported")
+	}
+	script("sleep 10; true")
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := extractThumbnail(ctx, "clip.mp4", out); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("err = %v, want the deadline", err)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("giving up took %v", took)
 	}
 }
 
