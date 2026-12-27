@@ -27,6 +27,12 @@ type Options struct {
 	PingInterval time.Duration
 	// StepTimeout bounds each individual handshake step. Defaults to 20 seconds.
 	StepTimeout time.Duration
+	// LoginStepTimeout replaces StepTimeout, when shorter, for logging in to a
+	// grid server while there are others left to fall back to, so one that
+	// answers and then stalls does not hold up the rest. It bounds each step
+	// rather than the whole login so that a slow link, which is slow to every
+	// server, still gets through. Defaults to 5 seconds.
+	LoginStepTimeout time.Duration
 	// MaxMessage is the largest message accepted or sent on a peer connection.
 	// Defaults to FrameoMaxMessage.
 	MaxMessage int
@@ -57,6 +63,9 @@ func (o *Options) withDefaults() *Options {
 	if c.StepTimeout <= 0 {
 		c.StepTimeout = 20 * time.Second
 	}
+	if c.LoginStepTimeout <= 0 {
+		c.LoginStepTimeout = 5 * time.Second
+	}
 	if c.MaxMessage <= 0 {
 		c.MaxMessage = FrameoMaxMessage
 	}
@@ -64,6 +73,18 @@ func (o *Options) withDefaults() *Options {
 		c.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	return c
+}
+
+// hurried is o with the time to connect and for each step cut to
+// LoginStepTimeout, for a server that others are waiting behind.
+func (o *Options) hurried() *Options {
+	c, d := *o, *o.Dialer
+	c.StepTimeout = min(o.StepTimeout, o.LoginStepTimeout)
+	if d.Timeout <= 0 || d.Timeout > c.StepTimeout {
+		d.Timeout = c.StepTimeout
+	}
+	c.Dialer = &d
+	return &c
 }
 
 // readLimit is the largest frame we will read. A peer message of MaxMessage
