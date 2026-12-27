@@ -373,3 +373,40 @@ func TestRecvDeliversMessagesSentBeforeClose(t *testing.T) {
 		t.Errorf("Recv = %q, want the message sent before the connection ended", got)
 	}
 }
+
+// TestConnectReportsTheGridHangingUp covers a grid that goes while a call is
+// waiting for its answer. The error must say the grid went, so a caller can
+// tell that from the frame not answering, and still carry why it went.
+func TestConnectReportsTheGridHangingUp(t *testing.T) {
+	fake := startGrid(t)
+	peerID, _ := fake.AddDevice(sdgtest.EchoDevice())
+	g := dial(t, fake)
+
+	fake.SetDropCalls(1)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := g.Connect(ctx, sdg.PeerID(peerID), "framedump")
+	if !errors.Is(err, sdg.ErrClosed) {
+		t.Fatalf("err = %v, want ErrClosed", err)
+	}
+	if cause := g.Err(); cause == nil || !errors.Is(err, cause) {
+		t.Errorf("err = %v does not carry the cause %v", err, cause)
+	}
+}
+
+// TestConnectToASilentPeerIsNotAGridLoss covers the grid hanging up while the
+// relay waits on a device that never answers. The relay is a socket of its
+// own, so the failure is the device's, not the grid's.
+func TestConnectToASilentPeerIsNotAGridLoss(t *testing.T) {
+	fake := startGrid(t)
+	peerID, _ := fake.AddDevice(sdgtest.EchoDevice())
+	g := dial(t, fake)
+
+	fake.SetUnanswered(1)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := g.Connect(ctx, sdg.PeerID(peerID), "framedump")
+	if !errors.Is(err, sdg.ErrPeerTimeout) || errors.Is(err, sdg.ErrClosed) {
+		t.Errorf("err = %v, want ErrPeerTimeout and not ErrClosed", err)
+	}
+}
