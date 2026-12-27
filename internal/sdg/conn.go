@@ -211,6 +211,17 @@ func (c *conn) handshake(m mode, expect *Key, longPK, longSK *Key, props []byte)
 // single one, which is what pinning a grid's servers needs. An empty set
 // accepts any key.
 func (c *conn) handshakeAny(m mode, allowed []Key, longPK, longSK *Key, props []byte) error {
+	if err := c.identify(allowed); err != nil {
+		return err
+	}
+	return c.finishHandshake(m, longPK, longSK, props)
+}
+
+// identify runs the anonymous opening of the handshake (TELL/WELC) and checks
+// the remote's long-term key against allowed. Because this client's own
+// identity is not sent until VOCH, Dial can race identify across every grid
+// server without registering duplicate sessions for the same client key.
+func (c *conn) identify(allowed []Key) error {
 	if err := c.writeBody(tellPacket()); err != nil {
 		return fmt.Errorf("sdg: %s: send TELL: %w", c.role, err)
 	}
@@ -227,7 +238,12 @@ func (c *conn) handshakeAny(m mode, allowed []Key, longPK, longSK *Key, props []
 			c.role, ErrKeyMismatch, c.serverLongPK, len(allowed))
 	}
 	c.log.Debug("remote identified", "conn", c.role, "key", c.serverLongPK.String())
+	return nil
+}
 
+// finishHandshake completes the handshake after identify: HELO/COOK establish
+// the session key, and VOCH/REDY authenticate this client's long-term identity.
+func (c *conn) finishHandshake(m mode, longPK, longSK *Key, props []byte) error {
 	pub, priv, err := generateEphemeral()
 	if err != nil {
 		return err
@@ -238,7 +254,7 @@ func (c *conn) handshakeAny(m mode, allowed []Key, longPK, longSK *Key, props []
 		return fmt.Errorf("sdg: %s: send HELO: %w", c.role, err)
 	}
 
-	payload, err = c.expectPacket(cmdCook)
+	payload, err := c.expectPacket(cmdCook)
 	if err != nil {
 		return fmt.Errorf("sdg: %s: awaiting COOK: %w", c.role, err)
 	}

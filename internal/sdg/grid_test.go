@@ -5,8 +5,12 @@ package sdg_test
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"io"
+	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -408,5 +412,251 @@ func TestConnectToASilentPeerIsNotAGridLoss(t *testing.T) {
 	_, err := g.Connect(ctx, sdg.PeerID(peerID), "framedump")
 	if !errors.Is(err, sdg.ErrPeerTimeout) || errors.Is(err, sdg.ErrClosed) {
 		t.Errorf("err = %v, want ErrPeerTimeout and not ErrClosed", err)
+	}
+}
+
+// TestDialLogsInToOneServer checks that racing the grid's servers logs this
+// client in to one of them only.
+func TestDialLogsInToOneServer(t *testing.T) {
+	var fakes []*sdgtest.Grid
+	var servers []sdg.Endpoint
+	for range 5 {
+		fake := startGrid(t)
+		fakes = append(fakes, fake)
+		servers = append(servers, endpoints(fake)...)
+	}
+	id, err := sdg.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	g, err := sdg.Dial(ctx, servers, id, testOptions())
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer g.Close()
+
+	// A losing login still under way would land within a moment.
+	time.Sleep(100 * time.Millisecond)
+	logins := 0
+	for _, fake := range fakes {
+		logins += fake.Dials()
+	}
+	if logins != 1 {
+		t.Errorf("Dial logged in to %d servers, want 1", logins)
+	}
+}
+
+// stubServer identifies itself with key and then lets the login fail, by saying
+// nothing more or by hanging up. began is closed once a login has started.
+func stubServer(t *testing.T, key sdgtest.Key, stall bool) (ep sdg.Endpoint, began chan struct{}) {
+	began = make(chan struct{})
+	var once sync.Once
+	ep = listen(t, func(nc net.Conn) {
+		if _, err := readRawFrame(nc); err != nil { // TELL
+			return
+		}
+		body := append([]byte("\xf0\x9f\x90\x9fWELC"), key[:]...)
+		_, _ = nc.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(body))), body...))
+		if _, err := readRawFrame(nc); err != nil { // HELO
+			return
+		}
+		once.Do(func() { close(began) })
+		if stall {
+			_, _ = io.Copy(io.Discard, nc) // until the client gives up
+		}
+	})
+	return ep, began
+}
+
+// TestDialFallsBackWhenLoginFails covers a server that identifies itself and
+// then fails the login. The good server is held back until that login has
+// begun, so the bad one is always the first candidate.
+func TestDialFallsBackWhenLoginFails(t *testing.T) {
+	for name, stall := range map[string]bool{"hangs up": false, "stalls": true} {
+		t.Run(name, func(t *testing.T) {
+			fake := startGrid(t)
+			bad, began := stubServer(t, fake.Long.Public, stall)
+			good := listen(t, func(nc net.Conn) {
+				select {
+				case <-began:
+					relay(nc, fake.Addr(), 0)
+				case <-t.Context().Done():
+				}
+			})
+			opt := testOptions()
+			opt.LoginStepTimeout = 200 * time.Millisecond
+			dialAll(t, opt, bad, good)
+		})
+	}
+}
+
+// TestDialRedialsAServerKeptWaiting covers a fallback server that gave up on
+// its half-open connection while another server's login was stalling.
+func TestDialRedialsAServerKeptWaiting(t *testing.T) {
+	fake := startGrid(t)
+	bad, began := stubServer(t, fake.Long.Public, true)
+	var conns atomic.Int32
+	good := listen(t, func(nc net.Conn) {
+		select {
+		case <-began:
+		case <-t.Context().Done():
+			return
+		}
+		if conns.Add(1) == 1 {
+			time.AfterFunc(100*time.Millisecond, func() { _ = nc.Close() })
+		}
+		relay(nc, fake.Addr(), 0)
+	})
+	opt := testOptions()
+	opt.LoginStepTimeout = 300 * time.Millisecond
+	dialAll(t, opt, bad, good)
+	if n := conns.Load(); n != 2 {
+		t.Errorf("the waiting server was dialled %d times, want 2", n)
+	}
+}
+
+// TestDialGivesUpOnAQuietRedial covers a waiting server that says nothing when
+// it is dialled again: it may not hold up the next one either.
+func TestDialGivesUpOnAQuietRedial(t *testing.T) {
+	fake := startGrid(t)
+	bad, began := stubServer(t, fake.Long.Public, true)
+	redialled := make(chan struct{})
+	var conns atomic.Int32
+	quiet := listen(t, func(nc net.Conn) {
+		select {
+		case <-began:
+		case <-t.Context().Done():
+			return
+		}
+		switch conns.Add(1) {
+		case 1:
+			relay(nc, fake.Addr(), 0)
+		case 2:
+			close(redialled)
+			_, _ = io.Copy(io.Discard, nc)
+		}
+	})
+	good := listen(t, func(nc net.Conn) {
+		select {
+		case <-redialled:
+			relay(nc, fake.Addr(), 0)
+		case <-t.Context().Done():
+		}
+	})
+	opt := testOptions()
+	opt.LoginStepTimeout = 300 * time.Millisecond
+	dialAll(t, opt, bad, quiet, good)
+}
+
+// TestDialOverASlowLink checks that the shorter login timeout applies to each
+// step: a login that takes longer than it in all, but keeps moving, gets
+// through even when no other server ever answers.
+func TestDialOverASlowLink(t *testing.T) {
+	fake := startGrid(t)
+	slow := listen(t, func(nc net.Conn) { relay(nc, fake.Addr(), 100*time.Millisecond) })
+	mute := listen(t, func(nc net.Conn) { _, _ = io.Copy(io.Discard, nc) })
+	opt := testOptions()
+	opt.LoginStepTimeout = 350 * time.Millisecond // a login is four round trips of 200ms
+	dialAll(t, opt, slow, mute)
+}
+
+// dialAll dials the given servers with a new identity and expects to get in.
+func dialAll(t *testing.T, opt *sdg.Options, servers ...sdg.Endpoint) {
+	t.Helper()
+	id, err := sdg.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	g, err := sdg.Dial(ctx, servers, id, opt)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	_ = g.Close()
+}
+
+// relay joins nc to the server at addr, holding everything back by delay in
+// each direction.
+func relay(nc net.Conn, addr string, delay time.Duration) {
+	up, err := net.Dial("tcp", addr)
+	if err != nil {
+		return
+	}
+	defer up.Close()
+	pump := func(dst, src net.Conn) {
+		buf := make([]byte, 4096)
+		for {
+			n, err := src.Read(buf)
+			time.Sleep(delay)
+			if n > 0 {
+				if _, err := dst.Write(buf[:n]); err != nil {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}
+	go func() { pump(up, nc); _ = up.Close() }()
+	pump(nc, up)
+}
+
+// listen serves every connection to a loopback port with handle.
+func listen(t *testing.T, handle func(net.Conn)) sdg.Endpoint {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			nc, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer nc.Close()
+				handle(nc)
+			}()
+		}
+	}()
+	addr := ln.Addr().(*net.TCPAddr)
+	return sdg.Endpoint{Host: addr.IP.String(), Port: addr.Port}
+}
+
+func readRawFrame(r io.Reader) ([]byte, error) {
+	var n [2]byte
+	if _, err := io.ReadFull(r, n[:]); err != nil {
+		return nil, err
+	}
+	body := make([]byte, binary.BigEndian.Uint16(n[:]))
+	_, err := io.ReadFull(r, body)
+	return body, err
+}
+
+// TestCallOnALostGridSaysWhy checks that asking a grid connection that has
+// already gone reports both that it is closed and what closed it.
+func TestCallOnALostGridSaysWhy(t *testing.T) {
+	fake := startGrid(t)
+	peerID, _ := fake.AddDevice(sdgtest.EchoDevice())
+	g := dial(t, fake)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	fake.SetDropCalls(1)
+	_, _ = g.Connect(ctx, sdg.PeerID(peerID), "framedump")
+	select {
+	case <-g.Done():
+	case <-ctx.Done():
+		t.Fatal("the grid connection never ended")
+	}
+	_, err := g.Connect(ctx, sdg.PeerID(peerID), "framedump")
+	if cause := g.Err(); cause == nil || !errors.Is(err, sdg.ErrClosed) || !errors.Is(err, cause) {
+		t.Errorf("err = %v, want ErrClosed carrying the cause %v", err, cause)
 	}
 }

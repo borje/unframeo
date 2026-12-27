@@ -37,11 +37,15 @@ type Grid struct {
 }
 
 // Dial connects to the grid, racing the given servers and keeping whichever
-// completes its handshake first, falling back to the rest if that one fails.
-// Racing rather than picking one (at random, or by a fixed preference) means
-// the nearest reachable server wins on its own, without needing to know
-// distances up front. It returns once the connection is fully established.
-// The identity is this client's long-term key pair; frames are paired to it.
+// answers first, falling back to the rest if that one fails. Racing rather
+// than picking one (at random, or by a fixed preference) means the nearest
+// reachable server wins on its own, without needing to know distances up front.
+//
+// Only the anonymous opening of the handshake (TCP connect and TELL/WELC) is
+// raced in parallel; authenticating this client's identity (VOCH/REDY) and
+// negotiating the grid protocol run on one candidate at a time. Racing those
+// too can log one identity in to several servers at once, and the grid is
+// suspected, though not confirmed, of hanging up on the earlier session.
 func Dial(ctx context.Context, servers []Endpoint, id *Identity, opt *Options) (*Grid, error) {
 	if len(servers) == 0 {
 		return nil, errors.New("sdg: no grid servers given")
@@ -54,15 +58,16 @@ func Dial(ctx context.Context, servers []Endpoint, id *Identity, opt *Options) (
 	raceCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	results := make(chan dialResult, len(servers))
+	results := make(chan probeResult, len(servers))
 	for _, ep := range servers {
 		go func(ep Endpoint) {
-			g, err := dialOne(raceCtx, ep, id, o)
-			results <- dialResult{ep, g, err}
+			c, err := probeOne(raceCtx, ep, o)
+			results <- probeResult{ep, c, err}
 		}(ep)
 	}
 
 	var errs []error
+	loginFailed := false
 	for received := 0; received < len(servers); received++ {
 		r := <-results
 		if r.err != nil {
@@ -70,33 +75,57 @@ func Dial(ctx context.Context, servers []Endpoint, id *Identity, opt *Options) (
 			errs = append(errs, fmt.Errorf("%s: %w", r.ep, r.err))
 			continue
 		}
-		// A winner is in hand: stop every other attempt, but keep listening
-		// in the background for any that were already past the point where
-		// cancellation could stop them, so their connections get closed
-		// instead of leaked.
+		others := len(servers) - received - 1
+		lo := o
+		if others > 0 {
+			lo = o.hurried()
+		}
+		c, err := r.c, error(nil)
+		if loginFailed {
+			// This one may have sat half open while an earlier login ran
+			// its course, and the server may have given up on it.
+			_ = c.close()
+			c, err = probeOne(ctx, r.ep, lo)
+		}
+		var g *Grid
+		if err == nil {
+			c.stepTimeout = lo.StepTimeout
+			g, err = finishGrid(ctx, c, id, o)
+		}
+		if err != nil {
+			loginFailed = true
+			o.Logger.Debug("grid server unusable", "server", r.ep.String(), "err", err)
+			errs = append(errs, fmt.Errorf("%s: %w", r.ep, err))
+			continue
+		}
+		// A winner is in hand: stop every other probe, and close any that
+		// already finished TELL/WELC before cancellation could stop them.
 		cancel()
-		go closeLateWinners(results, len(servers)-received-1)
-		return r.g, nil
+		go closeLateProbes(results, others)
+		return g, nil
 	}
 	return nil, fmt.Errorf("sdg: could not reach the grid: %w", errors.Join(errs...))
 }
 
-// dialResult is one racer's outcome, reported on Dial's results channel.
-type dialResult struct {
+// probeResult is one server's pre-auth probe outcome, reported on Dial's
+// results channel.
+type probeResult struct {
 	ep  Endpoint
-	g   *Grid
+	c   *conn
 	err error
 }
 
-func closeLateWinners(results <-chan dialResult, n int) {
+func closeLateProbes(results <-chan probeResult, n int) {
 	for range n {
-		if r := <-results; r.g != nil {
-			_ = r.g.Close()
+		if r := <-results; r.c != nil {
+			_ = r.c.close()
 		}
 	}
 }
 
-func dialOne(ctx context.Context, ep Endpoint, id *Identity, o *Options) (*Grid, error) {
+// probeOne connects to ep and runs only TELL/WELC (verifying ServerKeys),
+// leaving our client identity unsent until Dial selects this connection.
+func probeOne(ctx context.Context, ep Endpoint, o *Options) (*conn, error) {
 	nc, err := o.Dialer.DialContext(ctx, "tcp", ep.String())
 	if err != nil {
 		return nil, err
@@ -108,6 +137,24 @@ func dialOne(ctx context.Context, ep Endpoint, id *Identity, o *Options) (*Grid,
 	stop := watchCtx(ctx, nc)
 	defer stop()
 
+	if err := c.identify(o.ServerKeys); err != nil {
+		_ = c.close()
+		return nil, err
+	}
+	return c, nil
+}
+
+// finishGrid completes the authenticated handshake and grid bring-up on a
+// connection that already passed probeOne. On error it closes c.
+func finishGrid(ctx context.Context, c *conn, id *Identity, o *Options) (*Grid, error) {
+	stop := watchCtx(ctx, c.nc)
+	defer stop()
+
+	if err := ctx.Err(); err != nil {
+		_ = c.close()
+		return nil, err
+	}
+
 	g := &Grid{
 		c:       c,
 		id:      id,
@@ -116,7 +163,7 @@ func dialOne(ctx context.Context, ep Endpoint, id *Identity, o *Options) (*Grid,
 		done:    make(chan struct{}),
 	}
 
-	if err := c.handshakeAny(modeGrid, o.ServerKeys, &id.Public, &id.Private, certificateBlob(o.Certificate)); err != nil {
+	if err := c.finishHandshake(modeGrid, &id.Public, &id.Private, certificateBlob(o.Certificate)); err != nil {
 		_ = c.close()
 		return nil, err
 	}
@@ -374,7 +421,7 @@ func (g *Grid) call(ctx context.Context, msgType byte, build func(id uint32) pro
 	g.mu.Lock()
 	if g.pending == nil {
 		g.mu.Unlock()
-		return nil, ErrClosed
+		return nil, g.closedErr()
 	}
 	id := g.nextID
 	g.nextID++
