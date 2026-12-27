@@ -36,9 +36,12 @@ Descriptor fields:
               (alias: id)
   taken       optional capture time (Unix milliseconds or RFC3339 string)
   caption     optional caption overriding -caption
-  fit         optional bool overriding -fit
+  fit         optional bool overriding -fit and -scale: true shows the whole
+              photo, false crops it to fill the screen
   extension   optional format override
   ref         optional opaque caller reference echoed in results
+
+-focus applies to every item.
 
 Limit: maximum 100 items per batch; batches containing more than 100 items are
 rejected before opening a connection.
@@ -302,9 +305,11 @@ func processBatchItem(ctx context.Context, cfg *config.Config, o *options, cp **
 	if caption == "" {
 		caption = o.caption
 	}
-	fit := o.fit
+	fit, scale := o.fit, o.scale
 	if item.Fit != nil {
-		fit = *item.Fit
+		// Photo.Scale overrides Photo.Fit, so the -scale given for the whole
+		// batch is cleared for an item that says for itself.
+		fit, scale = *item.Fit, frameo.ScaleDefault
 	}
 
 	id, err := (*cp).SendPhoto(ctx, frameo.Photo{
@@ -314,6 +319,8 @@ func processBatchItem(ctx context.Context, cfg *config.Config, o *options, cp **
 		Taken:         taken,
 		Caption:       caption,
 		Fit:           fit,
+		Scale:         scale,
+		Center:        o.focus,
 		SingleSegment: o.singleSegment,
 	})
 	if err != nil {

@@ -102,6 +102,56 @@ func TestSendBatch(t *testing.T) {
 	}
 }
 
+// -scale and -focus reach every item of a batch, except that an item's own fit
+// wins over -scale.
+func TestSendBatchSetsScaleAndFocus(t *testing.T) {
+	frame := frameotest.New()
+	server := pairTestFrame(t, frame)
+	path := writePhotos(t, 1)[0]
+
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		fit    any
+		scale  pb.Media_ScaleType
+		cx, cy float32
+	}{
+		{"defaults", nil, nil, pb.Media_CENTER_POINT_CROP, 0.5, 0.5},
+		{"scale fit", []string{"-scale", "fit"}, nil, pb.Media_FIT_INSIDE, 0.5, 0.5},
+		{"scale none", []string{"-scale", "none"}, nil, pb.Media_NONE, 0.5, 0.5},
+		{"focus", []string{"-focus", "0.2,0.75"}, nil, pb.Media_CENTER_POINT_CROP, 0.2, 0.75},
+		{"item fit over scale fill", []string{"-scale", "fill"}, true, pb.Media_FIT_INSIDE, 0.5, 0.5},
+		{"item fill over scale fit", []string{"-scale", "fit", "-focus", "1,0"}, false, pb.Media_CENTER_POINT_CROP, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			item := map[string]any{"path": path}
+			if tc.fit != nil {
+				item["fit"] = tc.fit
+			}
+			line, err := json.Marshal(item)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := len(frame.Photos())
+			args := append([]string{"-server", server, "-net", "relay"}, tc.args...)
+			if out, err := runCLIWithStdin(t, string(line), append(args, "send-batch")...); err != nil {
+				t.Fatalf("send-batch: %v\noutput:\n%s", err, out)
+			}
+			photos := frame.Photos()
+			if len(photos) != before+1 {
+				t.Fatalf("the frame holds %d photos, want %d", len(photos), before+1)
+			}
+			m := photos[before].Media
+			if m.GetScaleType() != tc.scale {
+				t.Errorf("scale type = %v, want %v", m.GetScaleType(), tc.scale)
+			}
+			if m.GetCenterPointX() != tc.cx || m.GetCenterPointY() != tc.cy {
+				t.Errorf("focus = %v,%v, want %v,%v", m.GetCenterPointX(), m.GetCenterPointY(), tc.cx, tc.cy)
+			}
+		})
+	}
+}
+
 func TestDeleteAndHideBatch(t *testing.T) {
 	frame := frameotest.New()
 	frame.DeleteType = frameo.TypeDeleteMedia

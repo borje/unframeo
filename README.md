@@ -61,7 +61,8 @@ frame shows until the video plays. With ffmpeg, for example:
 Without `-taken` the video is filed under its file's modification time, which
 for a freshly transcoded clip is now; `touch -r in.mov clip.mp4` carries the
 original's time over instead. `-id`, `-caption` and `-json` work as they do for
-`send`; `-fit` and `-single-segment` are for photos and are refused.
+`send`; `-fit`, `-scale`, `-focus` and `-single-segment` are for photos and are
+refused.
 
 A newly paired client may send photos and nothing more. `list`, `get`, `hide`,
 `show` and `delete` need the owner's say-so, which `permission` asks for: the
@@ -109,7 +110,13 @@ when it connects. `pair` saves `user@host` as this client's; `name` shows it and
                          or RFC3339
     -json                print machine-readable JSON
     -ack                 with reactions, acknowledge what was collected
-    -fit                 fit the whole photo on screen instead of cropping
+    -fit                 fit the whole photo on screen instead of cropping (the
+                         same as -scale fit)
+    -scale <how>         how the frame fits each photo: fill, fit or none
+                         (default fill); an item's own fit overrides it in
+                         send-batch
+    -focus <x,y>         the point a fill crop keeps in view, each from 0 to 1
+                         from the top left (default 0.5,0.5)
     -out <path>          where get writes: a file for one photo, a directory
                          for many
     -size <which>        which stored copy get asks for (default full)
