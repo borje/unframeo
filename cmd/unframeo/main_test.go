@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -353,6 +354,60 @@ func TestSendVideoFromTheCommandLine(t *testing.T) {
 	}
 	if _, err := runCLI(t, "-server", server, "send-video", video); err == nil {
 		t.Error("send-video without a thumbnail was accepted")
+	}
+}
+
+// send-video honours the script options send takes, and refuses the photo-only
+// ones rather than ignoring them.
+func TestSendVideoTakesTheScriptOptions(t *testing.T) {
+	withConfig(t)
+	frame := frameotest.New()
+	server, code := startFakeFrame(t, frame)
+	if _, err := runCLI(t, "-server", server, "pair", code); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	video, thumb := filepath.Join(dir, "clip.mp4"), filepath.Join(dir, "clip.webp")
+	if err := os.WriteFile(video, bytes.Repeat([]byte{1}, 4000), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(thumb, bytes.Repeat([]byte{2}, 300), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCLI(t, "-server", server, "-json", "-id", "42",
+		"-taken", "2024-06-01T10:00:00Z", "send-video", video, thumb)
+	if err != nil {
+		t.Fatalf("send-video: %v", err)
+	}
+	var sent struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(out), &sent); err != nil {
+		t.Fatalf("output is not JSON: %v\n%s", err, out)
+	}
+	if sent.ID != "42" {
+		t.Errorf("reported id %q, want 42:\n%s", sent.ID, out)
+	}
+	got := frame.Photos()
+	if len(got) != 1 {
+		t.Fatalf("the frame holds %d items, want 1", len(got))
+	}
+	if id := got[0].Media.GetId(); id != 42 {
+		t.Errorf("filed under id %d, want 42", id)
+	}
+	want := time.Date(2024, 6, 1, 10, 0, 0, 0, time.UTC).UnixMilli()
+	if d := got[0].Media.GetCaptureDate(); d != want {
+		t.Errorf("capture date %d, want %d", d, want)
+	}
+
+	for _, flag := range []string{"-fit", "-single-segment"} {
+		if _, err := runCLI(t, "-server", server, flag, "send-video", video, thumb); err == nil {
+			t.Errorf("send-video %s was accepted", flag)
+		}
+	}
+	if n := len(frame.Photos()); n != 1 {
+		t.Errorf("a refused send-video reached the frame: it holds %d items", n)
 	}
 }
 
