@@ -16,8 +16,9 @@ can be fed from a script or a server instead of from the phone app.
     info                 describe the frame and how big its screen is
     send <file|url>...   send photos, from disk or from the web
     send-batch           send photos described by JSON lines on stdin
-    send-video <video> <thumbnail>
-                         send a video with the still the frame shows for it
+    send-video <video> [<thumbnail>]
+                         send a video with the still the frame shows for it,
+                         taken from the video with ffmpeg if not given
     list                 list the photos on the frame
     get <id>... | all    copy photos off the frame into files
     hide <id>...         hide photos without removing them
@@ -55,8 +56,14 @@ frame shows until the video plays. With ffmpeg, for example:
 
     ffmpeg -i in.mov -vf "scale='min(1920,iw)':'min(1088,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2" \
         -c:v libx264 -pix_fmt yuv420p -c:a aac -movflags +faststart clip.mp4
-    ffmpeg -i clip.mp4 -frames:v 1 -c:v libwebp -quality 85 clip.webp
-    unframeo -taken 2025-07-14T18:30:00+02:00 send-video clip.mp4 clip.webp
+    unframeo -taken 2025-07-14T18:30:00+02:00 send-video clip.mp4
+
+The still is a typical one of the first 100 frames, at most 1280 pixels a side,
+picked by ffmpeg, which has to be installed for it. To choose it yourself, name an image after
+the video, and ffmpeg is not needed:
+
+    ffmpeg -ss 12 -i clip.mp4 -frames:v 1 -c:v libwebp -quality 85 clip.webp
+    unframeo send-video clip.mp4 clip.webp
 
 Without `-taken` the video is filed under its file's modification time, which
 for a freshly transcoded clip is now; `touch -r in.mov clip.mp4` carries the

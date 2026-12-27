@@ -350,7 +350,7 @@ func TestSendVideoFromTheCommandLine(t *testing.T) {
 	if err := os.WriteFile(video, bytes.Repeat([]byte{1}, 40000), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(thumb, bytes.Repeat([]byte{2}, 3000), 0o600); err != nil {
+	if err := os.WriteFile(thumb, append([]byte("RIFF\x00\x00\x00\x00WEBPVP8 "), bytes.Repeat([]byte{2}, 3000)...), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	out, err := runCLI(t, "-server", server, "-caption", "Walk", "send-video", video, thumb)
@@ -364,8 +364,10 @@ func TestSendVideoFromTheCommandLine(t *testing.T) {
 	if len(got) != 1 || len(got[0].Extras) != 1 || got[0].Media.GetCaption() != "Walk" {
 		t.Fatalf("the frame holds %+v", got)
 	}
-	if _, err := runCLI(t, "-server", server, "send-video", video); err == nil {
-		t.Error("send-video without a thumbnail was accepted")
+	for _, files := range [][]string{{}, {video, thumb, "extra"}} {
+		if _, err := runCLI(t, append([]string{"-server", server, "send-video"}, files...)...); err == nil {
+			t.Errorf("send-video with %d arguments was accepted", len(files))
+		}
 	}
 }
 
@@ -384,7 +386,7 @@ func TestSendVideoTakesTheScriptOptions(t *testing.T) {
 	if err := os.WriteFile(video, bytes.Repeat([]byte{1}, 4000), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(thumb, bytes.Repeat([]byte{2}, 300), 0o600); err != nil {
+	if err := os.WriteFile(thumb, append([]byte("RIFF\x00\x00\x00\x00WEBPVP8 "), bytes.Repeat([]byte{2}, 300)...), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	out, err := runCLI(t, "-server", server, "-json", "-id", "42",
