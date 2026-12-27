@@ -324,6 +324,38 @@ func TestSendSeveralPhotosFromTheCommandLine(t *testing.T) {
 	}
 }
 
+func TestSendVideoFromTheCommandLine(t *testing.T) {
+	withConfig(t)
+	frame := frameotest.New()
+	server, code := startFakeFrame(t, frame)
+	if _, err := runCLI(t, "-server", server, "pair", code); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	video, thumb := filepath.Join(dir, "clip.mp4"), filepath.Join(dir, "clip.webp")
+	if err := os.WriteFile(video, bytes.Repeat([]byte{1}, 40000), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(thumb, bytes.Repeat([]byte{2}, 3000), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCLI(t, "-server", server, "-caption", "Walk", "send-video", video, thumb)
+	if err != nil {
+		t.Fatalf("send-video: %v", err)
+	}
+	if !strings.Contains(out, "Sent") {
+		t.Errorf("no send reported:\n%s", out)
+	}
+	got := frame.Photos()
+	if len(got) != 1 || len(got[0].Extras) != 1 || got[0].Media.GetCaption() != "Walk" {
+		t.Fatalf("the frame holds %+v", got)
+	}
+	if _, err := runCLI(t, "-server", server, "send-video", video); err == nil {
+		t.Error("send-video without a thumbnail was accepted")
+	}
+}
+
 // Listing's message number is known, so it works out of the box. Deleting's
 // is not, so it refuses by default and takes a candidate from -type. This
 // checks that path works, so that trying a candidate against a real frame is

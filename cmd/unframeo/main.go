@@ -35,6 +35,8 @@ Commands:
   info               describe the frame
   send <file|url>... send photos, from disk or from the web
   send-batch         send photos described by JSON lines on stdin
+  send-video <video> <thumbnail>
+                     send a video with the still the frame shows for it
   list               list the photos on the frame
   get <id>... | all  copy photos off the frame into files
   hide <id>...       hide photos without removing them
@@ -353,6 +355,8 @@ func dispatch(ctx context.Context, cfg *config.Config, o *options, cmd string, r
 		return cmdDeleteBatch(ctx, cfg, o, rest)
 	case "hide-batch":
 		return cmdHideBatch(ctx, cfg, o, rest)
+	case "send-video":
+		return cmdSendVideo(ctx, cfg, o, rest)
 	case "list":
 		return cmdList(ctx, cfg, o)
 	case "reactions":
@@ -426,7 +430,7 @@ func loadConfig(cmdName, path string) (*config.Config, error) {
 // knownCommands is checked before anything is read or written, so an unknown
 // command has no side effects.
 var knownCommands = map[string]bool{
-	"pair": true, "info": true, "send": true, "send-batch": true,
+	"pair": true, "info": true, "send": true, "send-batch": true, "send-video": true,
 	"list": true, "delete": true, "delete-batch": true,
 	"reactions": true, "ack-reactions": true,
 	"get":  true,
@@ -896,6 +900,27 @@ func cmdSend(ctx context.Context, cfg *config.Config, o *options, args []string)
 		}
 		fmt.Fprintf(o.out, "Sent %s to %s as %d.\n", s.name, frame, id)
 	}
+	return nil
+}
+
+// cmdSendVideo sends one video with the thumbnail the frame shows for it. The
+// video is sent as it is: transcoding it to what the frame plays is the
+// caller's job.
+func cmdSendVideo(ctx context.Context, cfg *config.Config, o *options, args []string) error {
+	if len(args) != 2 {
+		return errors.New("usage: unframeo send-video <video.mp4> <thumbnail.webp>")
+	}
+	c, frame, err := connect(ctx, cfg, o)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+
+	id, err := c.SendVideo(ctx, frameo.Video{Path: args[0], Thumb: args[1], Caption: o.caption})
+	if err != nil {
+		return fmt.Errorf("sending %s: %w", args[0], err)
+	}
+	fmt.Fprintf(o.out, "Sent %s to %s as %d.\n", args[0], frame, id)
 	return nil
 }
 
