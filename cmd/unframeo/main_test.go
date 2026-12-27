@@ -364,8 +364,10 @@ func TestSendVideoFromTheCommandLine(t *testing.T) {
 	if len(got) != 1 || len(got[0].Extras) != 1 || got[0].Media.GetCaption() != "Walk" {
 		t.Fatalf("the frame holds %+v", got)
 	}
-	if _, err := runCLI(t, "-server", server, "send-video", video); err == nil {
-		t.Error("send-video without a thumbnail was accepted")
+	for _, files := range [][]string{{}, {video, thumb, "extra"}} {
+		if _, err := runCLI(t, append([]string{"-server", server, "send-video"}, files...)...); err == nil {
+			t.Errorf("send-video with %d arguments was accepted", len(files))
+		}
 	}
 }
 

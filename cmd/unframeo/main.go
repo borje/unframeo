@@ -35,8 +35,9 @@ Commands:
   info               describe the frame
   send <file|url>... send photos, from disk or from the web
   send-batch         send photos described by JSON lines on stdin
-  send-video <video> <thumbnail>
-                     send a video with the still the frame shows for it
+  send-video <video> [<thumbnail>]
+                     send a video with the still the frame shows for it, taken
+                     from the video with ffmpeg if not given
   list               list the photos on the frame
   get <id>... | all  copy photos off the frame into files
   hide <id>...       hide photos without removing them
@@ -974,10 +975,11 @@ func cmdSend(ctx context.Context, cfg *config.Config, o *options, args []string)
 
 // cmdSendVideo sends one video with the thumbnail the frame shows for it. The
 // video is sent as it is: transcoding it to what the frame plays is the
-// caller's job.
+// caller's job. Without a thumbnail, ffmpeg takes one from the video, before
+// connecting so that a failure costs nothing.
 func cmdSendVideo(ctx context.Context, cfg *config.Config, o *options, args []string) error {
-	if len(args) != 2 {
-		return errors.New("usage: unframeo send-video <video.mp4> <thumbnail.webp>")
+	if len(args) != 1 && len(args) != 2 {
+		return errors.New("usage: unframeo send-video <video.mp4> [<thumbnail.webp>]")
 	}
 	// These shape how a photo is sent and have no counterpart for a video, so
 	// they are refused rather than quietly ignored.
@@ -993,6 +995,23 @@ func cmdSendVideo(ctx context.Context, cfg *config.Config, o *options, args []st
 	if o.singleSegment {
 		return errors.New("-single-segment applies to photos only, not send-video")
 	}
+
+	video := args[0]
+	var thumb string
+	if len(args) == 2 {
+		thumb = args[1]
+	} else {
+		dir, err := os.MkdirTemp("", "unframeo-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(dir)
+		thumb = filepath.Join(dir, "thumbnail.webp")
+		if err := extractThumbnail(ctx, video, thumb); err != nil {
+			return err
+		}
+	}
+
 	c, frame, err := connect(ctx, cfg, o)
 	if err != nil {
 		return err
@@ -1001,18 +1020,18 @@ func cmdSendVideo(ctx context.Context, cfg *config.Config, o *options, args []st
 
 	id, err := c.SendVideo(ctx, frameo.Video{
 		ID:      o.photoID,
-		Path:    args[0],
-		Thumb:   args[1],
+		Path:    video,
+		Thumb:   thumb,
 		Caption: o.caption,
 		Taken:   o.taken,
 	})
 	if err != nil {
-		return fmt.Errorf("sending %s: %w", args[0], err)
+		return fmt.Errorf("sending %s: %w", video, err)
 	}
 	if o.jsonOut {
-		return writeJSONSent(o.out, frame.name, args[0], id)
+		return writeJSONSent(o.out, frame.name, video, id)
 	}
-	fmt.Fprintf(o.out, "Sent %s to %s as %d.\n", args[0], frame, id)
+	fmt.Fprintf(o.out, "Sent %s to %s as %d.\n", video, frame, id)
 	return nil
 }
 
