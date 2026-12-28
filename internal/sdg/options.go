@@ -17,6 +17,9 @@ const FrameoMaxMessage = 16416
 // FrameoProtocol is the service name a Frameo frame answers on.
 const FrameoProtocol = "framedump"
 
+// DefaultStepTimeout is the StepTimeout used when Options leaves it unset.
+const DefaultStepTimeout = 20 * time.Second
+
 // Options tunes a grid connection. The zero value is usable; Dial fills in
 // defaults without modifying the caller's struct.
 type Options struct {
@@ -61,7 +64,7 @@ func (o *Options) withDefaults() *Options {
 		c.PingInterval = 30 * time.Second
 	}
 	if c.StepTimeout <= 0 {
-		c.StepTimeout = 20 * time.Second
+		c.StepTimeout = DefaultStepTimeout
 	}
 	if c.LoginStepTimeout <= 0 {
 		c.LoginStepTimeout = 5 * time.Second

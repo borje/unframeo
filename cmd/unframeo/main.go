@@ -65,6 +65,12 @@ Options:
                      local network first and fall back (default auto)
   -discover <dur>    how long to look for the frame on the local network
                      (default 2s)
+  -connect-timeout <dur>
+                     how long each stage of connecting may take, including
+                     the relay waiting for the frame to answer (default
+                     20s; raise it on slow or proxied paths, where a
+                     pairing attempt that times out has spent its
+                     one-shot code)
   -addr <host:port>  connect directly to this paired frame address; requires
                      -net local and skips mDNS discovery
   -caption <text>    caption to send with a photo
@@ -189,6 +195,7 @@ type options struct {
 	timeout       time.Duration
 	network       string
 	discover      time.Duration
+	connectTimeout time.Duration
 	localAddr     string
 	configPath    string
 	server        string
@@ -250,6 +257,7 @@ func runWithIO(args []string, stdin io.Reader, stdout io.Writer) error {
 	fs.DurationVar(&o.timeout, "timeout", 15*time.Minute, "give up after this long")
 	fs.StringVar(&o.network, "net", networkAuto, "local, relay or auto")
 	fs.DurationVar(&o.discover, "discover", 2*time.Second, "how long to look for the frame on the local network")
+	fs.DurationVar(&o.connectTimeout, "connect-timeout", sdg.DefaultStepTimeout, "how long each stage of connecting may take")
 	fs.StringVar(&o.localAddr, "addr", "", "direct frame host:port; requires -net local")
 	fs.StringVar(&o.configPath, "config", "", "configuration file")
 	fs.StringVar(&o.server, "server", "", "grid server to use")
@@ -286,6 +294,9 @@ func runWithIO(args []string, stdin io.Reader, stdout io.Writer) error {
 	// wrong-route-without-saying-so that -net is checked to prevent.
 	if o.discover <= 0 {
 		return fmt.Errorf("-discover %v: expected a positive duration", o.discover)
+	}
+	if o.connectTimeout <= 0 {
+		return fmt.Errorf("-connect-timeout %v: expected a positive duration", o.connectTimeout)
 	}
 	if o.localAddr != "" {
 		if o.network != networkLocal {
@@ -513,8 +524,9 @@ func dialGrid(ctx context.Context, cfg *config.Config, o *options) (*sdg.Grid, e
 		return nil, err
 	}
 	return sdg.Dial(ctx, servers, id, &sdg.Options{
-		Logger:     o.logger(),
-		ServerKeys: keys,
+		Logger:      o.logger(),
+		ServerKeys:  keys,
+		StepTimeout: o.connectTimeout,
 	})
 }
 
@@ -718,7 +730,7 @@ func connectLocal(ctx context.Context, cfg *config.Config, o *options, peer sdg.
 		}
 		dial, cancel := context.WithTimeout(ctx, localDialTimeout)
 		defer cancel()
-		p, err := sdg.DialLocal(dial, ep, peer, id, sdg.LocalProtocol, &sdg.Options{Logger: o.logger()})
+		p, err := sdg.DialLocal(dial, ep, peer, id, sdg.LocalProtocol, &sdg.Options{Logger: o.logger(), StepTimeout: o.connectTimeout})
 		return p, ep, err
 	}
 
@@ -738,7 +750,7 @@ func connectLocal(ctx context.Context, cfg *config.Config, o *options, peer sdg.
 	ep := sdg.Endpoint{Host: addr.String(), Port: found.Port}
 	dial, cancelDial := context.WithTimeout(ctx, localDialTimeout)
 	defer cancelDial()
-	p, err := sdg.DialLocal(dial, ep, peer, id, sdg.LocalProtocol, &sdg.Options{Logger: o.logger()})
+	p, err := sdg.DialLocal(dial, ep, peer, id, sdg.LocalProtocol, &sdg.Options{Logger: o.logger(), StepTimeout: o.connectTimeout})
 	if err != nil {
 		// Our own budget running out reads as a bare deadline error, which
 		// says nothing about which of the two waits ended the attempt.
