@@ -174,7 +174,10 @@ type QueuedReaction struct {
 type Servable struct {
 	Data               []byte
 	Extension          string
-	CaptureDate        int64  // epoch millis; zero means the frame reports none
+	CaptureDate        int64 // epoch millis; zero means the frame reports none
+	ScaleType          pb.Media_ScaleType
+	CenterPointX       float32 // crop focus, 0..1
+	CenterPointY       float32
 	Thumbnail          []byte // appended after the photo and described in extra
 	ThumbnailExtension string
 	// Preview is the smaller stored copy, handed out for a bound this frame
@@ -665,6 +668,9 @@ func (f *Frame) headerFor(id int64, data []byte, ext string) *pb.Media {
 		FileExtension: ext,
 		Type:          pb.Media_PICTURE,
 		CaptureDate:   item.CaptureDate,
+		ScaleType:     item.ScaleType,
+		CenterPointX:  item.CenterPointX,
+		CenterPointY:  item.CenterPointY,
 	}
 	if len(item.Thumbnail) > 0 {
 		header.Extra = []*pb.Extra{{

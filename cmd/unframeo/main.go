@@ -1220,7 +1220,13 @@ func cmdGet(ctx context.Context, cfg *config.Config, o *options, args []string) 
 			failed++
 			continue
 		}
-		fmt.Fprintf(o.out, "Saved %s from %s%s, %d bytes.\n", path, frame, pixels(d), len(d.Data))
+		scale := fmt.Sprintf("%d", int32(d.Media.GetScaleType()))
+		if named, ok := frameo.ScaleOf(d.Media.GetScaleType()); ok {
+			scale = named.String()
+		}
+		fmt.Fprintf(o.out, "Saved %s from %s%s, %d bytes, scale %s, focus %g,%g.\n",
+			path, frame, pixels(d), len(d.Data), scale,
+			d.Media.GetCenterPointX(), d.Media.GetCenterPointY())
 	}
 	if failed > 0 {
 		return fmt.Errorf("%d of %d photo(s) could not be fetched", failed, len(ids))
@@ -1420,17 +1426,11 @@ func parseSize(s string) (photoSize, error) {
 // parseScale reads -scale. -fit is the older spelling of -scale fit, so the
 // two may be given together only when they agree.
 func parseScale(s string, fit bool) (frameo.Scale, error) {
-	var scale frameo.Scale
-	switch s {
-	case "":
+	if s == "" {
 		return frameo.ScaleDefault, nil
-	case "fill":
-		scale = frameo.ScaleFill
-	case "fit":
-		scale = frameo.ScaleFit
-	case "none":
-		scale = frameo.ScaleNone
-	default:
+	}
+	scale, ok := frameo.ParseScale(s)
+	if !ok {
 		return 0, fmt.Errorf("-scale %q: expected fill, fit or none", s)
 	}
 	if fit && scale != frameo.ScaleFit {
