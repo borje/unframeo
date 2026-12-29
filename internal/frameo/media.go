@@ -65,6 +65,52 @@ const (
 	ScaleNone
 )
 
+// String is the spelling the command line uses for the scale: fill, fit
+// or none. ScaleDefault has no spelling of its own -- it defers to
+// Photo.Fit -- and an unknown value prints as its number.
+func (s Scale) String() string {
+	switch s {
+	case ScaleFill:
+		return "fill"
+	case ScaleFit:
+		return "fit"
+	case ScaleNone:
+		return "none"
+	default:
+		return fmt.Sprintf("Scale(%d)", int(s))
+	}
+}
+
+// ParseScale reads a scale in the spelling String prints.
+func ParseScale(s string) (Scale, bool) {
+	switch s {
+	case "fill":
+		return ScaleFill, true
+	case "fit":
+		return ScaleFit, true
+	case "none":
+		return ScaleNone, true
+	default:
+		return ScaleDefault, false
+	}
+}
+
+// ScaleOf is the Scale a Media header's scale type names. The second
+// result is false for a value outside the enum, which a newer frame
+// could send and this code cannot name.
+func ScaleOf(t pb.Media_ScaleType) (Scale, bool) {
+	switch t {
+	case pb.Media_CENTER_POINT_CROP:
+		return ScaleFill, true
+	case pb.Media_FIT_INSIDE:
+		return ScaleFit, true
+	case pb.Media_NONE:
+		return ScaleNone, true
+	default:
+		return ScaleDefault, false
+	}
+}
+
 // PhotoFileError reports a photo that was refused before anything was sent,
 // because its file could not be read or could not be described to the frame.
 // The connection is untouched by it, so a caller sending several photos can

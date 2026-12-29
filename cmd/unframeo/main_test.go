@@ -563,6 +563,38 @@ func TestGetWritesPhotosToDisk(t *testing.T) {
 	}
 }
 
+// TestGetPrintsScaleAndFocus: how the frame crops a photo arrives only in
+// the download header, so get has to show it or it is lost. The scale is
+// printed in its -scale spelling, so what get reports can be handed back
+// to send, and both are printed even at their defaults, so a missing
+// value is a fact on the line rather than an absence to interpret.
+func TestGetPrintsScaleAndFocus(t *testing.T) {
+	withConfig(t)
+	frame := frameotest.New()
+	frame.GetMediaType = frameo.TypeGetMedia
+	frame.Servable = map[int64]frameotest.Servable{
+		111: {Data: jpegBytes(2000, 1), Extension: "jpg",
+			ScaleType: pb.Media_CENTER_POINT_CROP, CenterPointX: 0.25, CenterPointY: 0.75},
+		222: {Data: jpegBytes(2000, 9), Extension: "jpg"},
+	}
+	server, code := startFakeFrame(t, frame)
+
+	if _, err := runCLI(t, "-server", server, "pair", code); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := runCLI(t, "-server", server, "-out", t.TempDir(), "get", "111", "222")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if !strings.Contains(out, ", scale fill, focus 0.25,0.75.") {
+		t.Errorf("want the scale and focus on the saved line:\n%s", out)
+	}
+	if !strings.Contains(out, ", scale none, focus 0,0.") {
+		t.Errorf("want the default scale and focus on the saved line:\n%s", out)
+	}
+}
+
 // TestGetKeepsGoingPastAMissingPhoto is the batch policy: one id that cannot be
 // fetched costs that id and nothing else, and the run still reports failure.
 func TestGetKeepsGoingPastAMissingPhoto(t *testing.T) {
