@@ -563,6 +563,37 @@ func TestGetWritesPhotosToDisk(t *testing.T) {
 	}
 }
 
+// TestGetPrintsTheCaption: the caption the frame stores with a photo arrives
+// only in the download header, so get has to show it or it is lost. It is
+// printed even when empty, so a missing caption is a fact on the line rather
+// than an absence to interpret, and quoted, so free text keeps one photo to
+// one line.
+func TestGetPrintsTheCaption(t *testing.T) {
+	withConfig(t)
+	frame := frameotest.New()
+	frame.GetMediaType = frameo.TypeGetMedia
+	frame.Servable = map[int64]frameotest.Servable{
+		111: {Data: jpegBytes(2000, 1), Extension: "jpg", Caption: "first steps"},
+		222: {Data: jpegBytes(2000, 9), Extension: "jpg"},
+	}
+	server, code := startFakeFrame(t, frame)
+
+	if _, err := runCLI(t, "-server", server, "pair", code); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := runCLI(t, "-server", server, "-out", t.TempDir(), "get", "111", "222")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if !strings.Contains(out, `, caption "first steps".`) {
+		t.Errorf("want the caption on the saved line:\n%s", out)
+	}
+	if !strings.Contains(out, `, caption "".`) {
+		t.Errorf("want the empty caption on the saved line:\n%s", out)
+	}
+}
+
 // TestGetKeepsGoingPastAMissingPhoto is the batch policy: one id that cannot be
 // fetched costs that id and nothing else, and the run still reports failure.
 func TestGetKeepsGoingPastAMissingPhoto(t *testing.T) {

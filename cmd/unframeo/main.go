@@ -1220,7 +1220,7 @@ func cmdGet(ctx context.Context, cfg *config.Config, o *options, args []string) 
 			failed++
 			continue
 		}
-		fmt.Fprintf(o.out, "Saved %s from %s%s, %d bytes.\n", path, frame, pixels(d), len(d.Data))
+		fmt.Fprintf(o.out, "Saved %s from %s%s, %d bytes, caption %q.\n", path, frame, pixels(d), len(d.Data), d.Media.GetCaption())
 	}
 	if failed > 0 {
 		return fmt.Errorf("%d of %d photo(s) could not be fetched", failed, len(ids))
