@@ -3,6 +3,7 @@
 package sdg
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"net"
@@ -20,8 +21,13 @@ const FrameoProtocol = "framedump"
 // Options tunes a grid connection. The zero value is usable; Dial fills in
 // defaults without modifying the caller's struct.
 type Options struct {
-	// Dialer opens TCP connections. Defaults to a 15-second dual-stack dialer.
-	Dialer *net.Dialer
+	// Dialer opens TCP connections. Defaults to a 15-second dual-stack
+	// dialer, or -- for grid and relay connections only -- a CONNECT-proxy
+	// dialer when the environment names a proxy (see proxydial.go). Setting
+	// a dialer here opts out of the proxy entirely.
+	Dialer interface {
+		DialContext(ctx context.Context, network, addr string) (net.Conn, error)
+	}
 	// PingInterval is how often to ping the grid. The grid drops connections
 	// that go quiet, so this cannot be disabled. Defaults to 30 seconds.
 	PingInterval time.Duration
@@ -78,12 +84,18 @@ func (o *Options) withDefaults() *Options {
 // hurried is o with the time to connect and for each step cut to
 // LoginStepTimeout, for a server that others are waiting behind.
 func (o *Options) hurried() *Options {
-	c, d := *o, *o.Dialer
+	c := *o
 	c.StepTimeout = min(o.StepTimeout, o.LoginStepTimeout)
-	if d.Timeout <= 0 || d.Timeout > c.StepTimeout {
-		d.Timeout = c.StepTimeout
+	// Only a plain dialer has a timeout to cut. A proxy dialer bounds its
+	// CONNECT exchange by the caller's deadline, which the login race
+	// already sets, so it is left as it is.
+	if nd, ok := o.Dialer.(*net.Dialer); ok {
+		d := *nd
+		if d.Timeout <= 0 || d.Timeout > c.StepTimeout {
+			d.Timeout = c.StepTimeout
+		}
+		c.Dialer = &d
 	}
-	c.Dialer = &d
 	return &c
 }
 
