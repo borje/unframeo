@@ -758,6 +758,18 @@ func TestDiscoverFlagIsChecked(t *testing.T) {
 	}
 }
 
+func TestConnectTimeoutFlagIsChecked(t *testing.T) {
+	withConfig(t)
+	if _, err := runCLI(t, "-connect-timeout", "-2s", "info"); err == nil ||
+		!strings.Contains(err.Error(), "-connect-timeout") {
+		t.Errorf("-connect-timeout -2s: err = %v, want it to name the unusable timeout", err)
+	}
+	if _, err := runCLI(t, "-connect-timeout", "0", "info"); err == nil ||
+		!strings.Contains(err.Error(), "-connect-timeout") {
+		t.Errorf("-connect-timeout 0: err = %v, want it to name the unusable timeout", err)
+	}
+}
+
 // TestNamedServerMeansTheRelay covers the rule that keeps these tests off the
 // network: a grid named with -server is a deliberate route, so the local
 // network is not searched unless -net asks for it.
