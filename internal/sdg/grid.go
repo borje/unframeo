@@ -54,6 +54,14 @@ func Dial(ctx context.Context, servers []Endpoint, id *Identity, opt *Options) (
 		return nil, errors.New("sdg: no identity given")
 	}
 	o := opt.withDefaults()
+	// A caller who named no dialer gets the environment's proxy, if any,
+	// for the grid and the relay it nominates. DialLocal does not do this:
+	// a frame on the local network is reached directly.
+	if opt == nil || opt.Dialer == nil {
+		if pd := envProxyDialer(); pd != nil {
+			o.Dialer = pd
+		}
+	}
 
 	raceCtx, cancel := context.WithCancel(ctx)
 	defer cancel()

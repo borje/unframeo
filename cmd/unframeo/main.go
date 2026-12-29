@@ -118,6 +118,13 @@ their acknowledge_ids as arguments or on stdin. Options may follow the name of
 these commands, and of info, list and the batch commands, as well as come
 before it.
 
+On a network that only lets traffic out through an HTTP proxy, grid and
+relay connections tunnel through it with CONNECT: https_proxy names the
+proxy, and no_proxy hosts are reached directly. A frame on the local
+network is always reached directly. The proxy sees where a connection
+goes, not what is in it: the grid server's key is still verified before
+anything identifying is sent.
+
 get writes each photo as <date>_<time>_<id>.<extension> in the current
 directory unless -out says otherwise, so a directory of them sorts into the
 order the photos were taken. A frame that reports no capture date leaves the
