@@ -690,6 +690,67 @@ func TestPhotoFileName(t *testing.T) {
 	}
 }
 
+// TestPhotoPathStaysInItsDirectory: the extension in a generated name is
+// the frame's own report, so a name built from a hostile one must not
+// resolve to a path anywhere but the directory the user named, under the
+// name that was generated.
+func TestPhotoPathStaysInItsDirectory(t *testing.T) {
+	for name, want := range map[string]string{
+		"111.jpg":         filepath.Join("photos", "111.jpg"),
+		"111.tar.gz":      filepath.Join("photos", "111.tar.gz"),
+		"111.../../../x":  "",
+		"111.../../x":     "",
+		"111.jpg/x":       "",
+		"111./etc/passwd": "",
+	} {
+		got, err := photoPath("photos", name)
+		if want == "" {
+			if err == nil {
+				t.Errorf("photoPath(photos, %q) = %q, want a refusal", name, got)
+			}
+			continue
+		}
+		if err != nil || got != want {
+			t.Errorf("photoPath(photos, %q) = %q, %v; want %q", name, got, err, want)
+		}
+	}
+	if got, err := photoPath(".", "111.jpg"); err != nil || got != "111.jpg" {
+		t.Errorf("photoPath(., 111.jpg) = %q, %v; want 111.jpg", got, err)
+	}
+}
+
+// TestGetRefusesAnExtensionThatEscapesTheDirectory is the same refusal end
+// to end: the photo whose frame-reported extension points out of -out is
+// reported and skipped, the rest of the batch is still saved, and nothing
+// is written where the extension pointed.
+func TestGetRefusesAnExtensionThatEscapesTheDirectory(t *testing.T) {
+	withConfig(t)
+	frame := frameotest.New()
+	frame.GetMediaType = frameo.TypeGetMedia
+	want := jpegBytes(4000, 7)
+	frame.Servable = map[int64]frameotest.Servable{
+		111: {Data: want, Extension: "/../../evil"},
+		222: {Data: want, Extension: "jpg"},
+	}
+	server, code := startFakeFrame(t, frame)
+
+	if _, err := runCLI(t, "-server", server, "pair", code); err != nil {
+		t.Fatal(err)
+	}
+
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "photos")
+	if _, err := runCLI(t, "-server", server, "-out", dir, "get", "111", "222"); err == nil {
+		t.Error("want an error when a photo cannot be saved under its generated name")
+	}
+	if _, err := os.Stat(filepath.Join(parent, "evil")); err == nil {
+		t.Error("the extension chose where the photo was written")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "222.jpg")); err != nil {
+		t.Errorf("the rest of the batch was not saved: %v", err)
+	}
+}
+
 // TestGetNamesPhotosByWhenTheyWereTaken checks the names sort into the order
 // the photos were taken, which is the point of leading with the date.
 func TestGetNamesPhotosByWhenTheyWereTaken(t *testing.T) {
