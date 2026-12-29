@@ -1210,7 +1210,13 @@ func cmdGet(ctx context.Context, cfg *config.Config, o *options, args []string) 
 		}
 		path := file
 		if path == "" {
-			path = filepath.Join(dir, photoFileName(id, d.Media.GetCaptureDate(), o.size.variant, d.Extension()))
+			var err error
+			path, err = photoPath(dir, photoFileName(id, d.Media.GetCaptureDate(), o.size.variant, d.Extension()))
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "unframeo: photo %d: %v\n", id, err)
+				failed++
+				continue
+			}
 		}
 		// A file that cannot be written is reported like a photo that cannot be
 		// fetched, for the same reason: the rest of the batch is still worth
@@ -1291,6 +1297,25 @@ func photoFileName(id, captureDate int64, variant, ext string) string {
 		name += "_" + variant
 	}
 	return name + "." + ext
+}
+
+// photoPath is where a photo saved under a generated name goes: in dir,
+// under exactly that name.
+//
+// The name is generated here, but its extension is the frame's own report,
+// and filepath.Join cleans what it joins -- so an extension of
+// "/../../somewhere/x" would otherwise choose where get writes, and one of
+// "../../x" would collapse onto a different file in dir itself. Checking
+// only that the resolved path stays inside dir would allow the second, so
+// the check is that it resolves to dir and the name, one element,
+// unchanged. A photo the user named outright with -out does not come
+// through here: that path is theirs to choose.
+func photoPath(dir, name string) (string, error) {
+	path := filepath.Join(dir, name)
+	if filepath.Dir(path) != filepath.Clean(dir) || filepath.Base(path) != name {
+		return "", fmt.Errorf("file name %q is not a plain name in %s", name, dir)
+	}
+	return path, nil
 }
 
 // getTarget works out where the photos go. One photo may be named directly;
